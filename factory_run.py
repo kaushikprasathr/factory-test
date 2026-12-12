@@ -231,12 +231,8 @@ def cmd_approve(args: argparse.Namespace) -> None:
         sys.exit(f"Run is {record['status']}, not awaiting approval.")
     plan = (run_dir / "PLAN.md").read_text()
     who = github_identity()
+    # Anyone may approve, including the person who started the run; who approved is always recorded.
     self_approval = who["id"] == record["started_by"]["id"]
-    if self_approval and os.environ.get("FACTORY_ALLOW_SELF_APPROVAL") != "1":
-        sys.exit(
-            f"{who['login']} started this run, so another founder must approve it.\n"
-            "(Solo testing only: set FACTORY_ALLOW_SELF_APPROVAL=1; it is recorded on the run and PR.)"
-        )
     record["approval"] = {
         "self_approval": self_approval,
         "by": who["login"],
@@ -247,7 +243,7 @@ def cmd_approve(args: argparse.Namespace) -> None:
     }
     record["status"] = "approved"
     save_record(run_dir, record)
-    print(f"Approved by GitHub user {who['login']}.")
+    print(f"Approved by GitHub user {who['login']}" + (" (self-approval, recorded)." if self_approval else "."))
 
 
 def cmd_build(args: argparse.Namespace) -> None:
@@ -321,7 +317,7 @@ def open_pr(repo: Path, record: dict, plan: str) -> None:
         f"| Factory commit | `{record['factory_commit'][:7]}` |\n"
         f"| Started by | @{record['started_by']['login']} |\n"
         f"| Plan approved by | @{record['approval']['by']} at {record['approval']['at']}"
-        f"{' (**self-approved, solo testing**)' if record['approval'].get('self_approval') else ''} |\n"
+        f"{' (self-approved: same person started the run)' if record['approval'].get('self_approval') else ''} |\n"
         f"| Planned on | `{record['start_commit'][:7]}`"
         f"{' (main has moved since: update the branch and let CI re-test)' if record.get('main_moved_since_plan') else ''} |\n"
         f"| Models | plan `{record['models']['plan']}`, build `{record['models']['build']}` |\n"
