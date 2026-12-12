@@ -150,8 +150,10 @@ def cmd_plan(args: argparse.Namespace) -> None:
     repo = Path(args.repo).resolve()
     start_commit = ensure_current(repo, "The product repo")
     brief = (repo / args.brief).resolve()
-    if not brief.is_relative_to(repo) or not brief.is_file():
-        sys.exit("--brief must be a file inside the product repo, e.g. briefs/003-x.md")
+    if not brief.is_relative_to(repo):
+        sys.exit("--brief must be a path inside the product repo, e.g. briefs/003-x.md")
+    if not brief.is_file():
+        sys.exit(f"{args.brief} is not on the product repo's main. Merge the brief's PR first.")
     brief_rel = str(brief.relative_to(repo))
     if subprocess.run(["git", "-C", str(repo), "ls-files", "--error-unmatch", brief_rel],
                       capture_output=True).returncode != 0:
