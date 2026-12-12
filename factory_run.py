@@ -1,0 +1,340 @@
+"""Lean AI software factory: brief -> plan (read-only) -> human approval -> build -> PR.
+
+Uses the OpenHands SDK. The agent runs in a pinned Docker image; this host script
+checks freshness and approvals, runs tests, commits, pushes and opens the PR.
+The agent never holds the GitHub token.
+
+Usage (run from the factory repo root):
+  uv run factory_run.py plan    --repo ../provenant-test --brief briefs/003-x.md
+  uv run factory_run.py approve --run <run-id>   # approver = GitHub login in gh-factory
+  uv run factory_run.py build   --run <run-id>   # pushes factory/<run-id> and opens a PR
+
+Rules enforced here:
+  - the factory checkout must equal origin/main (everyone runs the latest factory)
+  - the product repo must be on main, clean, and equal to origin/main
+  - the brief must be committed in the product repo (reviewed like code)
+The model key comes from the environment or ./.env (ANTHROPIC_API_KEY); it is never printed.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+os.environ.setdefault("OPENHANDS_SUPPRESS_BANNER", "1")
+
+from dotenv import load_dotenv  # noqa: E402
+from pydantic import SecretStr  # noqa: E402
+
+from openhands.sdk import LLM, Agent, Conversation, Event  # noqa: E402
+from openhands.sdk.security.confirmation_policy import NeverConfirm  # noqa: E402
+from openhands.tools.preset.default import get_default_tools  # noqa: E402
+from openhands.tools.preset.planning import (  # noqa: E402
+    format_plan_structure,
+    get_planning_tools,
+)
+from openhands.workspace import DockerWorkspace  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+RUNS = HERE / "runs"
+# Factory GitHub identity lives in its own gh config dir, separate from other accounts.
+GH_CONFIG_DIR = Path(os.environ.get("FACTORY_GH_CONFIG_DIR", Path.home() / ".config" / "gh-factory"))
+IMAGE = "ghcr.io/openhands/agent-server:1.68.0-python"  # pinned, never "latest"
+# One model per stage: stronger model plans, cheaper model codes.
+PLAN_MODEL = "anthropic/claude-opus-5-5"
+BUILD_MODEL = "anthropic/claude-sonnet-5-5"
+BUDGET_USD = 1.00  # hard stop per stage
+REPO_IN_CONTAINER = "/workspace/repo"
+RUN_IN_CONTAINER = "/workspace/run"
+
+
+def now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def gh_env() -> dict:
+    return {**os.environ, "GH_CONFIG_DIR": str(GH_CONFIG_DIR)}
+
+
+def ensure_current(repo: Path, what: str) -> str:
+    """Refuse to run unless `repo` is clean, on main, and equal to origin/main. Returns HEAD."""
+    git(repo, "fetch", "-q", "origin")
+    if git(repo, "status", "--porcelain"):
+        sys.exit(f"{what} has uncommitted changes; commit or discard them first.")
+    if git(repo, "rev-parse", "--abbrev-ref", "HEAD") != "main":
+        sys.exit(f"{what} is not on main; run: git -C {repo} checkout main")
+    head, remote = git(repo, "rev-parse", "HEAD"), git(repo, "rev-parse", "origin/main")
+    if head != remote:
+        sys.exit(f"{what} differs from origin/main; run: git -C {repo} pull --ff-only")
+    return head
+
+
+def load_record(run_dir: Path) -> dict:
+    return json.loads((run_dir / "run.json").read_text())
+
+
+def save_record(run_dir: Path, record: dict) -> None:
+    (run_dir / "run.json").write_text(json.dumps(record, indent=2) + "\n")
+
+
+def make_llm(model: str, usage_id: str) -> LLM:
+    load_dotenv(HERE / ".env")
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if not key:
+        sys.exit("ANTHROPIC_API_KEY is not set (environment or factory .env).")
+    return LLM(model=model, api_key=SecretStr(key), usage_id=usage_id)
+
+
+def workspace(repo: Path, run_dir: Path) -> DockerWorkspace:
+    return DockerWorkspace(
+        server_image=IMAGE,
+        platform="linux/arm64",
+        working_dir=REPO_IN_CONTAINER,
+        volumes=[f"{repo}:{REPO_IN_CONTAINER}", f"{run_dir}:{RUN_IN_CONTAINER}"],
+    )
+
+
+def run_stage(stage: str, agent: Agent, repo: Path, run_dir: Path, message: str) -> dict:
+    """Run one agent stage in Docker; log every event; return metrics."""
+    events_file = (run_dir / f"{stage}-events.jsonl").open("a")
+    counts: dict[str, int] = {}
+
+    def on_event(event: Event) -> None:
+        kind = type(event).__name__
+        counts[kind] = counts.get(kind, 0) + 1
+        events_file.write(event.model_dump_json() + "\n")
+        events_file.flush()
+
+    started = time.monotonic()
+    with workspace(repo, run_dir) as ws:
+        conv = Conversation(
+            agent=agent,
+            workspace=ws,
+            callbacks=[on_event],
+            max_budget_per_run=BUDGET_USD,
+            tags={"stage": stage, "run": run_dir.name},
+        )
+        conv.set_confirmation_policy(NeverConfirm())
+        conv.send_message(message)
+        conv.run()
+        metrics = conv.conversation_stats.get_combined_metrics()
+        usage = metrics.accumulated_token_usage
+        result = {
+            "status": str(conv.state.execution_status),
+            "seconds": round(time.monotonic() - started, 1),
+            "cost_usd": round(metrics.accumulated_cost, 4),
+            "prompt_tokens": usage.prompt_tokens if usage else None,
+            "completion_tokens": usage.completion_tokens if usage else None,
+            "cache_read_tokens": usage.cache_read_tokens if usage else None,
+            "event_counts": counts,
+        }
+        conv.close()
+    events_file.close()
+    return result
+
+
+def cmd_plan(args: argparse.Namespace) -> None:
+    factory_commit = ensure_current(HERE, "The factory repo")
+    repo = Path(args.repo).resolve()
+    start_commit = ensure_current(repo, "The product repo")
+    brief = (repo / args.brief).resolve()
+    if not brief.is_relative_to(repo) or not brief.is_file():
+        sys.exit("--brief must be a file inside the product repo, e.g. briefs/003-x.md")
+    brief_rel = str(brief.relative_to(repo))
+    if subprocess.run(["git", "-C", str(repo), "ls-files", "--error-unmatch", brief_rel],
+                      capture_output=True).returncode != 0:
+        sys.exit("The brief is not committed on main. Add it through a reviewed PR first.")
+
+    run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
+    run_dir = RUNS / run_id
+    run_dir.mkdir(parents=True)
+    record = {
+        "run_id": run_id,
+        "brief": brief_rel,
+        "factory_commit": factory_commit,
+        "product_remote": git(repo, "remote", "get-url", "origin"),
+        "brief_text": brief.read_text(),
+        "repo": str(repo),
+        "start_commit": start_commit,
+        "start_branch": git(repo, "rev-parse", "--abbrev-ref", "HEAD"),
+        "agent": "openhands-sdk 1.68.0",
+        "image": IMAGE,
+        "models": {"plan": PLAN_MODEL, "build": BUILD_MODEL},
+        "started_by": github_identity(),
+        "created_at": now(),
+        "status": "planning",
+    }
+    save_record(run_dir, record)
+
+    llm = make_llm(PLAN_MODEL, "planner")
+    plan_path = f"{RUN_IN_CONTAINER}/PLAN.md"
+    planner = Agent(
+        llm=llm,
+        tools=get_planning_tools(plan_path=plan_path),  # glob, grep, PLAN.md-only editor
+        system_prompt_filename="system_prompt_planning.j2",
+        system_prompt_kwargs={"plan_structure": format_plan_structure()},
+    )
+    msg = (
+        f"Write an implementation plan for the brief below for the repository at {REPO_IN_CONTAINER}. "
+        f"Write the plan only to {plan_path}. List any assumptions explicitly. "
+        "First read AGENTS.md, then docs/knowledge/, docs/decisions/ and docs/features/ in the "
+        "repository, and follow them. The plan must include updating "
+        f"docs/features/{brief.stem}.md.\n\n{record['brief_text']}"
+    )
+    record["plan_stage"] = run_stage("plan", planner, repo, run_dir, msg)
+
+    # Enforcement check: the planning stage must not have changed the repo.
+    changed = git(repo, "status", "--porcelain")
+    record["plan_stage"]["repo_changed"] = bool(changed)
+    record["status"] = "awaiting_approval" if not changed else "failed_plan_changed_repo"
+    save_record(run_dir, record)
+
+    plan_file = run_dir / "PLAN.md"
+    print(plan_file.read_text() if plan_file.exists() else "(no PLAN.md written)")
+    print(f"\nRun: {run_id}  status: {record['status']}  plan stage: {record['plan_stage']}")
+    print(f"Approve with: uv run factory_run.py approve --run {run_id}")
+
+
+def github_identity() -> dict:
+    """Who is acting, from the logged-in GitHub CLI account (not a typed name or git config)."""
+    env = gh_env()
+    try:
+        out = subprocess.run(
+            ["gh", "api", "user", "--jq", "{login: .login, id: .id}"],
+            capture_output=True, text=True, timeout=30, env=env,
+        )
+    except FileNotFoundError:
+        sys.exit("GitHub CLI (gh) is not installed; it is needed to identify the approver.")
+    if out.returncode != 0:
+        sys.exit(f"Could not read the GitHub login. Run: GH_CONFIG_DIR={GH_CONFIG_DIR} gh auth login")
+    return json.loads(out.stdout)
+
+
+def cmd_approve(args: argparse.Namespace) -> None:
+    run_dir = RUNS / args.run
+    record = load_record(run_dir)
+    if record["status"] != "awaiting_approval":
+        sys.exit(f"Run is {record['status']}, not awaiting approval.")
+    plan = (run_dir / "PLAN.md").read_text()
+    who = github_identity()
+    record["approval"] = {
+        "by": who["login"],
+        "github_id": who["id"],
+        "source": "gh api user",
+        "at": now(),
+        "plan_sha256": __import__("hashlib").sha256(plan.encode()).hexdigest(),
+    }
+    record["status"] = "approved"
+    save_record(run_dir, record)
+    print(f"Approved by GitHub user {who['login']}.")
+
+
+def cmd_build(args: argparse.Namespace) -> None:
+    run_dir = RUNS / args.run
+    record = load_record(run_dir)
+    if record.get("status") != "approved":
+        sys.exit("Refusing to build: the plan has no recorded approval.")
+    plan = (run_dir / "PLAN.md").read_text()
+    sha = __import__("hashlib").sha256(plan.encode()).hexdigest()
+    if sha != record["approval"]["plan_sha256"]:
+        sys.exit("Refusing to build: PLAN.md changed after approval.")
+    record["build_factory_commit"] = ensure_current(HERE, "The factory repo")
+    repo = Path(record["repo"])
+    if ensure_current(repo, "The product repo") != record["start_commit"]:
+        sys.exit("Refusing to build: main moved since planning; plan again.")
+
+    branch = f"factory/{record['run_id']}"
+    git(repo, "checkout", "-b", branch)
+    record["branch"] = branch
+    record["status"] = "building"
+    save_record(run_dir, record)
+
+    builder = Agent(llm=make_llm(BUILD_MODEL, "builder"), tools=get_default_tools(enable_browser=False))
+    msg = (
+        "Implement the APPROVED plan below in this repository. Follow it; do not expand scope. "
+        "Add tests for every acceptance criterion and run the tests until they pass. "
+        "Python tools may need installing in this container (e.g. `pip install uv` then `uv run pytest -q`). "
+        "Follow AGENTS.md. Do not commit, push, or create files outside the repository.\n\n"
+        f"## Brief\n{record['brief_text']}\n\n## Approved plan\n{plan}"
+    )
+    record["build_stage"] = run_stage("build", builder, repo, run_dir, msg)
+
+    # Host-side verification and commit: the agent never commits.
+    test = subprocess.run(
+        ["uv", "run", "--quiet", "pytest", "-q"], cwd=repo, capture_output=True, text=True
+    )
+    record["host_tests"] = {"exit_code": test.returncode, "tail": test.stdout.strip().splitlines()[-1:]}
+    record["changed_files"] = git(repo, "status", "--porcelain").splitlines()
+    if test.returncode == 0 and record["changed_files"]:
+        git(repo, "add", "-A")
+        git(
+            repo, "commit", "-m",
+            f"factory: {Path(record['brief']).stem}\n\n"
+            f"Factory-Run: {record['run_id']}\n"
+            f"Approved-By: {record['approval']['by']}",
+        )
+        record["result_commit"] = git(repo, "rev-parse", "HEAD")
+        record["status"] = "built"
+        save_record(run_dir, record)
+        open_pr(repo, record, plan)
+    else:
+        record["status"] = "build_failed"
+    git(repo, "checkout", "-q", "main")
+    save_record(run_dir, record)
+    print(json.dumps({k: record.get(k) for k in ("status", "branch", "pr_url", "host_tests", "build_stage")}, indent=2))
+
+
+def open_pr(repo: Path, record: dict, plan: str) -> None:
+    """Host-side: push the branch and open a PR. Uses the gh-factory login, never the agent."""
+    git(repo, "push", "-q", "-u", "origin", record["branch"])
+    p, b = record["plan_stage"], record["build_stage"]
+    body = (
+        f"Built by the factory from `{record['brief']}`.\n\n"
+        "| | |\n|---|---|\n"
+        f"| Factory run | `{record['run_id']}` |\n"
+        f"| Factory commit | `{record['factory_commit'][:7]}` |\n"
+        f"| Started by | @{record['started_by']['login']} |\n"
+        f"| Plan approved by | @{record['approval']['by']} at {record['approval']['at']} |\n"
+        f"| Models | plan `{record['models']['plan']}`, build `{record['models']['build']}` |\n"
+        f"| Cost | plan ${p['cost_usd']}, build ${b['cost_usd']} |\n"
+        f"| Host tests | {' '.join(record['host_tests']['tail'])} |\n\n"
+        f"<details><summary>Approved plan</summary>\n\n{plan}\n</details>\n\n"
+        "Needs human review before merge.\n"
+    )
+    out = subprocess.run(
+        ["gh", "pr", "create", "--base", "main", "--head", record["branch"],
+         "--title", f"factory: {Path(record['brief']).stem}", "--body", body],
+        cwd=repo, env=gh_env(), capture_output=True, text=True,
+    )
+    if out.returncode != 0:
+        record["status"] = "pr_failed"
+        record["pr_error"] = out.stderr.strip()[-500:]
+        return
+    record["pr_url"] = out.stdout.strip().splitlines()[-1]
+    record["status"] = "pr_open"
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("plan"); a.add_argument("--brief", required=True); a.add_argument("--repo", required=True)
+    a = sub.add_parser("approve"); a.add_argument("--run", required=True)
+    a = sub.add_parser("build"); a.add_argument("--run", required=True)
+    args = p.parse_args()
+    {"plan": cmd_plan, "approve": cmd_approve, "build": cmd_build}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()
