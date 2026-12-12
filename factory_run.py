@@ -231,7 +231,14 @@ def cmd_approve(args: argparse.Namespace) -> None:
         sys.exit(f"Run is {record['status']}, not awaiting approval.")
     plan = (run_dir / "PLAN.md").read_text()
     who = github_identity()
+    self_approval = who["id"] == record["started_by"]["id"]
+    if self_approval and os.environ.get("FACTORY_ALLOW_SELF_APPROVAL") != "1":
+        sys.exit(
+            f"{who['login']} started this run, so another founder must approve it.\n"
+            "(Solo testing only: set FACTORY_ALLOW_SELF_APPROVAL=1; it is recorded on the run and PR.)"
+        )
     record["approval"] = {
+        "self_approval": self_approval,
         "by": who["login"],
         "github_id": who["id"],
         "source": "gh api user",
@@ -254,11 +261,16 @@ def cmd_build(args: argparse.Namespace) -> None:
         sys.exit("Refusing to build: PLAN.md changed after approval.")
     record["build_factory_commit"] = ensure_current(HERE, "The factory repo")
     repo = Path(record["repo"])
-    if ensure_current(repo, "The product repo") != record["start_commit"]:
-        sys.exit("Refusing to build: main moved since planning; plan again.")
+    # main may have moved (another founder merged). Build from the planned commit anyway;
+    # GitHub's up-to-date rule and CI then test this change combined with the new main.
+    record["main_at_build"] = ensure_current(repo, "The product repo")
+    record["main_moved_since_plan"] = record["main_at_build"] != record["start_commit"]
+    if record["main_moved_since_plan"]:
+        print("Note: main moved since planning. Building from the planned commit; "
+              "the PR will need 'Update branch' and CI will re-test the combined code.")
 
     branch = f"factory/{record['run_id']}"
-    git(repo, "checkout", "-b", branch)
+    git(repo, "checkout", "-q", "-b", branch, record["start_commit"])
     record["branch"] = branch
     record["status"] = "building"
     save_record(run_dir, record)
@@ -308,7 +320,10 @@ def open_pr(repo: Path, record: dict, plan: str) -> None:
         f"| Factory run | `{record['run_id']}` |\n"
         f"| Factory commit | `{record['factory_commit'][:7]}` |\n"
         f"| Started by | @{record['started_by']['login']} |\n"
-        f"| Plan approved by | @{record['approval']['by']} at {record['approval']['at']} |\n"
+        f"| Plan approved by | @{record['approval']['by']} at {record['approval']['at']}"
+        f"{' (**self-approved, solo testing**)' if record['approval'].get('self_approval') else ''} |\n"
+        f"| Planned on | `{record['start_commit'][:7]}`"
+        f"{' (main has moved since: update the branch and let CI re-test)' if record.get('main_moved_since_plan') else ''} |\n"
         f"| Models | plan `{record['models']['plan']}`, build `{record['models']['build']}` |\n"
         f"| Cost | plan ${p['cost_usd']}, build ${b['cost_usd']} |\n"
         f"| Host tests | {' '.join(record['host_tests']['tail'])} |\n\n"
