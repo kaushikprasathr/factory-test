@@ -24,7 +24,7 @@ Lean AI software factory (test). Turns a reviewed brief into a reviewed PR on th
 ## Guarantees enforced by the script
 - The factory and product checkouts must equal `origin/main`, so everyone runs the latest factory.
 - The brief must be committed in the product repo.
-- No build without an approval of that exact plan (hash check), by someone other than the person who started the run. `FACTORY_ALLOW_SELF_APPROVAL=1` is for solo testing only and is recorded on the PR.
+- No build without an approval of that exact plan (hash check). Anyone may approve, including the person who started the run. The approver's GitHub login and ID, and whether it was a self-approval, are recorded on the run and shown in the PR.
 - If main moved since planning, the build still runs from the planned commit. GitHub then requires the PR to be updated, and CI re-tests the combined code.
 - The agent never gets the GitHub token. The host does all Git and GitHub work.
 - Run records are in `runs/<id>/` (gitignored). They will move to Railway Postgres.
