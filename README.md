@@ -28,3 +28,9 @@ Lean AI software factory (test). Turns a reviewed brief into a reviewed PR on th
 - If main moved since planning, the build still runs from the planned commit. GitHub then requires the PR to be updated, and CI re-tests the combined code.
 - The agent never gets the GitHub token. The host does all Git and GitHub work.
 - Run records are in `runs/<id>/` (gitignored). They will move to Railway Postgres.
+
+## Budget
+
+Each agent stage stops at `FACTORY_BUDGET_USD` (default `1.00`). OpenHands checks between steps, so a stage can go over by one model call.
+A stopped stage does not crash the factory: the run is recorded as `over_budget` (plan: not approvable; build: no PR,
+unfinished work committed only to the local `factory/<run>` branch so main stays clean). Other stops are `plan_error` / `build_error`.

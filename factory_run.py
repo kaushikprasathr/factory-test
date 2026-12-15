@@ -33,6 +33,7 @@ from dotenv import load_dotenv  # noqa: E402
 from pydantic import SecretStr  # noqa: E402
 
 from openhands.sdk import LLM, Agent, Conversation, Event  # noqa: E402
+from openhands.sdk.conversation.exceptions import ConversationRunError  # noqa: E402
 from openhands.sdk.security.confirmation_policy import NeverConfirm  # noqa: E402
 from openhands.tools.preset.default import get_default_tools  # noqa: E402
 from openhands.tools.preset.planning import (  # noqa: E402
@@ -49,7 +50,8 @@ IMAGE = "ghcr.io/openhands/agent-server:1.68.0-python"  # pinned, never "latest"
 # One model per stage: stronger model plans, cheaper model codes.
 PLAN_MODEL = "anthropic/claude-opus-5-5"
 BUILD_MODEL = "anthropic/claude-sonnet-5-5"
-BUDGET_USD = 1.00  # hard stop per stage
+# Hard stop per stage. OpenHands checks it between steps, so a stage can go over by one model call.
+BUDGET_USD = float(os.environ.get("FACTORY_BUDGET_USD", "1.00"))
 REPO_IN_CONTAINER = "/workspace/repo"
 RUN_IN_CONTAINER = "/workspace/run"
 
@@ -128,7 +130,13 @@ def run_stage(stage: str, agent: Agent, repo: Path, run_dir: Path, message: str)
         )
         conv.set_confirmation_policy(NeverConfirm())
         conv.send_message(message)
-        conv.run()
+        stop = None
+        try:
+            conv.run()
+        except ConversationRunError as exc:  # e.g. the budget stopped the run
+            err = exc.conversation_error
+            stop = {"code": getattr(err, "code", None) or type(exc.original_exception).__name__,
+                    "detail": getattr(err, "detail", None) or str(exc)}
         metrics = conv.conversation_stats.get_combined_metrics()
         usage = metrics.accumulated_token_usage
         result = {
@@ -139,6 +147,9 @@ def run_stage(stage: str, agent: Agent, repo: Path, run_dir: Path, message: str)
             "completion_tokens": usage.completion_tokens if usage else None,
             "cache_read_tokens": usage.cache_read_tokens if usage else None,
             "event_counts": counts,
+            "budget_usd": BUDGET_USD,
+            "over_budget": bool(stop and (stop["code"] == "MaxBudgetReached" or "budget" in stop["detail"].lower())),
+            "stopped": stop,
         }
         conv.close()
     events_file.close()
@@ -200,13 +211,23 @@ def cmd_plan(args: argparse.Namespace) -> None:
     # Enforcement check: the planning stage must not have changed the repo.
     changed = git(repo, "status", "--porcelain")
     record["plan_stage"]["repo_changed"] = bool(changed)
-    record["status"] = "awaiting_approval" if not changed else "failed_plan_changed_repo"
+    if changed:
+        record["status"] = "failed_plan_changed_repo"
+    elif record["plan_stage"]["over_budget"]:
+        record["status"] = "over_budget"
+    elif record["plan_stage"]["stopped"]:
+        record["status"] = "plan_error"
+    else:
+        record["status"] = "awaiting_approval"
     save_record(run_dir, record)
 
     plan_file = run_dir / "PLAN.md"
     print(plan_file.read_text() if plan_file.exists() else "(no PLAN.md written)")
     print(f"\nRun: {run_id}  status: {record['status']}  plan stage: {record['plan_stage']}")
-    print(f"Approve with: uv run factory_run.py approve --run {run_id}")
+    if record["status"] == "awaiting_approval":
+        print(f"Approve with: uv run factory_run.py approve --run {run_id}")
+    else:
+        print("Not approvable. Fix the cause (e.g. raise FACTORY_BUDGET_USD or shrink the brief) and plan again.")
 
 
 def github_identity() -> dict:
@@ -287,7 +308,10 @@ def cmd_build(args: argparse.Namespace) -> None:
     )
     record["host_tests"] = {"exit_code": test.returncode, "tail": test.stdout.strip().splitlines()[-1:]}
     record["changed_files"] = git(repo, "status", "--porcelain").splitlines()
-    if test.returncode == 0 and record["changed_files"]:
+    if record["build_stage"]["over_budget"] or record["build_stage"]["stopped"]:
+        record["status"] = "over_budget" if record["build_stage"]["over_budget"] else "build_error"
+        keep_partial_work(repo, record)
+    elif test.returncode == 0 and record["changed_files"]:
         git(repo, "add", "-A")
         git(
             repo, "commit", "-m",
@@ -301,9 +325,20 @@ def cmd_build(args: argparse.Namespace) -> None:
         open_pr(repo, record, plan)
     else:
         record["status"] = "build_failed"
+        keep_partial_work(repo, record)
     git(repo, "checkout", "-q", "main")
     save_record(run_dir, record)
     print(json.dumps({k: record.get(k) for k in ("status", "branch", "pr_url", "host_tests", "build_stage")}, indent=2))
+
+
+def keep_partial_work(repo: Path, record: dict) -> None:
+    """Commit unfinished work to the local run branch (never pushed), so main stays clean."""
+    if git(repo, "status", "--porcelain"):
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m",
+            f"factory (incomplete, {record['status']}): {Path(record['brief']).stem}\n\n"
+            f"Factory-Run: {record['run_id']}")
+        record["partial_commit"] = git(repo, "rev-parse", "HEAD")
 
 
 def open_pr(repo: Path, record: dict, plan: str) -> None:
