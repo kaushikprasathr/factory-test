@@ -1,4 +1,4 @@
-"""Lean AI software factory: brief -> plan (read-only) -> human approval -> build -> PR.
+"""Lean AI software factory: brief -> plan (read-only) -> human approval -> tests -> build -> PR.
 
 Uses the OpenHands SDK. The agent runs in a pinned Docker image; this host script
 checks freshness and approvals, runs tests, commits, pushes and opens the PR.
@@ -7,12 +7,14 @@ The agent never holds the GitHub token.
 Usage (run from the factory repo root):
   uv run factory_run.py plan    --repo ../provenant-test --brief briefs/003-x.md
   uv run factory_run.py approve --run <run-id>   # approver = GitHub login in gh-factory
-  uv run factory_run.py build   --run <run-id>   # pushes factory/<run-id> and opens a PR
+  uv run factory_run.py build   --run <run-id>   # tester, then builder; pushes factory/<run-id>, opens a PR
 
 Rules enforced here:
   - the factory checkout must equal origin/main (everyone runs the latest factory)
   - the product repo must be on main, clean, and equal to origin/main
   - the brief must be committed in the product repo (reviewed like code)
+  - build = two agents in a fixed order: a tester writes the tests first (it may change only
+    tests/), then a builder writes the code (it may not change tests/). Checked by the host.
 The model key comes from the environment or ./.env (ANTHROPIC_API_KEY); it is never printed.
 """
 from __future__ import annotations
@@ -35,6 +37,7 @@ from pydantic import SecretStr  # noqa: E402
 
 from openhands.sdk import LLM, Agent, Conversation, Event  # noqa: E402
 from openhands.sdk.conversation.exceptions import ConversationRunError  # noqa: E402
+from openhands.sdk.hooks import HookConfig  # noqa: E402
 from openhands.sdk.security.confirmation_policy import NeverConfirm  # noqa: E402
 from openhands.tools.preset.default import get_default_tools  # noqa: E402
 from openhands.tools.preset.planning import (  # noqa: E402
@@ -51,12 +54,14 @@ IMAGE = "ghcr.io/openhands/agent-server:1.68.0-python"  # pinned, never "latest"
 # One model per stage: stronger model plans, cheaper model codes.
 PLAN_MODEL = "anthropic/claude-opus-5-5"
 BUILD_MODEL = "anthropic/claude-sonnet-5-5"
+TEST_MODEL = "anthropic/claude-sonnet-5-5"
 # Hard stop per stage. OpenHands checks it between steps, so a stage can go over by one model call.
 # Planning reads the whole knowledge base and writes a long plan, so it gets more than building.
 # FACTORY_BUDGET_USD sets both; FACTORY_PLAN_BUDGET_USD / FACTORY_BUILD_BUDGET_USD win over it.
 _ALL = os.environ.get("FACTORY_BUDGET_USD")
 PLAN_BUDGET_USD = float(os.environ.get("FACTORY_PLAN_BUDGET_USD", _ALL or "2.00"))
 BUILD_BUDGET_USD = float(os.environ.get("FACTORY_BUILD_BUDGET_USD", _ALL or "1.00"))
+TEST_BUDGET_USD = float(os.environ.get("FACTORY_TEST_BUDGET_USD", _ALL or "1.00"))
 REPO_IN_CONTAINER = "/workspace/repo"
 RUN_IN_CONTAINER = "/workspace/run"
 
@@ -113,7 +118,8 @@ def workspace(repo: Path, run_dir: Path) -> DockerWorkspace:
     )
 
 
-def run_stage(stage: str, agent: Agent, repo: Path, run_dir: Path, message: str, budget: float) -> dict:
+def run_stage(stage: str, agent: Agent, repo: Path, run_dir: Path, message: str, budget: float,
+              hook_config: HookConfig | None = None) -> dict:
     """Run one agent stage in Docker; log every event; return metrics."""
     events_file = (run_dir / f"{stage}-events.jsonl").open("a")
     counts: dict[str, int] = {}
@@ -132,6 +138,7 @@ def run_stage(stage: str, agent: Agent, repo: Path, run_dir: Path, message: str,
             callbacks=[on_event],
             max_budget_per_run=budget,
             tags={"stage": stage, "run": run_dir.name},
+            hook_config=hook_config,
         )
         conv.set_confirmation_policy(NeverConfirm())
         conv.send_message(message)
@@ -189,7 +196,7 @@ def cmd_plan(args: argparse.Namespace) -> None:
         "start_branch": git(repo, "rev-parse", "--abbrev-ref", "HEAD"),
         "agent": "openhands-sdk 1.68.0",
         "image": IMAGE,
-        "models": {"plan": PLAN_MODEL, "build": BUILD_MODEL},
+        "models": {"plan": PLAN_MODEL, "test": TEST_MODEL, "build": BUILD_MODEL},
         "started_by": github_identity(),
         "created_at": now(),
         "status": "planning",
@@ -338,23 +345,40 @@ def cmd_build(args: argparse.Namespace) -> None:
     record["status"] = "building"
     save_record(run_dir, record)
 
+    # Stage 1: the tester writes the tests from the brief, before any code exists.
+    if not run_tester(repo, run_dir, record, plan):
+        keep_partial_work(repo, record)
+        git(repo, "checkout", "-q", "main")
+        save_record(run_dir, record)
+        print(json.dumps({k: record.get(k) for k in ("status", "branch", "tests")}, indent=2))
+        return
+
+    # Stage 2: the builder writes the code until those tests pass. It may not change tests/.
     builder = Agent(llm=make_llm(BUILD_MODEL, "builder"), tools=get_default_tools(enable_browser=False))
     msg = (
         "Implement the APPROVED plan below in this repository. Follow it; do not expand scope. "
-        "Add tests for every acceptance criterion and run the tests until they pass. "
+        "A separate tester has already written and committed the tests for this brief: "
+        f"{', '.join(record['tests']['files'])}. Make them pass, and keep all other tests passing. "
+        "Do NOT edit, add or delete anything under tests/. If you believe a test is wrong, leave it "
+        "unchanged and explain which test and why in your final message. "
         "Python tools may need installing in this container (e.g. `pip install uv` then `uv run pytest -q`). "
         "Follow AGENTS.md. Do not commit, push, or create files outside the repository.\n\n"
         f"## Brief\n{record['brief_text']}\n\n## Approved plan\n{plan}"
     )
     record["build_stage"] = run_stage("build", builder, repo, run_dir, msg, BUILD_BUDGET_USD)
 
-    # Host-side verification and commit: the agent never commits.
+    # Host-side verification and commit: the agents never commit.
+    record["builder_changed_tests"] = changed_paths(repo, record["tests"]["commit"], "tests/")
     test = subprocess.run(
         ["uv", "run", "--quiet", "pytest", "-q"], cwd=repo, capture_output=True, text=True
     )
     record["host_tests"] = {"exit_code": test.returncode, "tail": test.stdout.strip().splitlines()[-1:]}
+    record["coverage"] = coverage_percent(repo)
     record["changed_files"] = git(repo, "status", "--porcelain").splitlines()
-    if record["build_stage"]["over_budget"] or record["build_stage"]["stopped"]:
+    if record["builder_changed_tests"]:
+        record["status"] = "builder_changed_tests"
+        keep_partial_work(repo, record)
+    elif record["build_stage"]["over_budget"] or record["build_stage"]["stopped"]:
         record["status"] = "over_budget" if record["build_stage"]["over_budget"] else "build_error"
         keep_partial_work(repo, record)
     elif test.returncode == 0 and record["changed_files"]:
@@ -377,6 +401,110 @@ def cmd_build(args: argparse.Namespace) -> None:
     print(json.dumps({k: record.get(k) for k in ("status", "branch", "pr_url", "host_tests", "build_stage")}, indent=2))
 
 
+ONLY_TESTS_HOOK = """import json, sys
+inp = json.load(sys.stdin).get("tool_input") or {}
+if inp.get("command") != "view" and not str(inp.get("path", "")).startswith("/workspace/repo/tests/"):
+    print("Blocked: the tester may only change files under tests/.", file=sys.stderr)
+    sys.exit(2)
+"""
+
+
+def changed_paths(repo: Path, since: str, prefix: str, inside: bool = True) -> list[str]:
+    """Paths changed since a commit (committed, staged, unstaged or untracked), filtered by prefix."""
+    paths = set(git(repo, "diff", "--name-only", since).splitlines())
+    paths |= set(git(repo, "ls-files", "--others", "--exclude-standard").splitlines())
+    return sorted(p for p in paths if p and p.startswith(prefix) == inside)
+
+
+def run_pytest_junit(repo: Path, out: Path, files: list[str]) -> dict:
+    """Run pytest on some files; return per-test outcomes from the JUnit report."""
+    import xml.etree.ElementTree as ET
+    proc = subprocess.run(["uv", "run", "--quiet", "pytest", "-q", f"--junitxml={out}", *files],
+                          cwd=repo, capture_output=True, text=True)
+    outcomes: dict[str, str] = {}
+    if out.exists():
+        for case in ET.parse(out).iter("testcase"):
+            failed = any(c.tag in ("failure", "error") for c in case)
+            skipped = any(c.tag == "skipped" for c in case)
+            outcomes[case.get("name", "")] = "failed" if failed else "skipped" if skipped else "passed"
+    return {"exit_code": proc.returncode, "tail": proc.stdout.strip().splitlines()[-1:], "outcomes": outcomes}
+
+
+def coverage_percent(repo: Path) -> float | None:
+    """Line coverage of app/ for the whole suite, if pytest-cov is installed in the product repo."""
+    proc = subprocess.run(["uv", "run", "--quiet", "pytest", "-q", "--cov=app", "--cov-report=term"],
+                          cwd=repo, capture_output=True, text=True)
+    m = re.search(r"^TOTAL\s+.*?(\d+)%\s*$", proc.stdout, re.M)
+    return float(m.group(1)) if m else None
+
+
+def run_tester(repo: Path, run_dir: Path, record: dict, plan: str) -> bool:
+    """Tester stage. Returns True when the tests are committed and the builder may start."""
+    (run_dir / "hooks").mkdir(exist_ok=True)
+    (run_dir / "hooks" / "only_tests.py").write_text(ONLY_TESTS_HOOK)
+    hooks = HookConfig.model_validate({"pre_tool_use": [{"matcher": "file_editor", "hooks": [
+        {"command": f"python3 {RUN_IN_CONTAINER}/hooks/only_tests.py"}]}]})
+    tester = Agent(llm=make_llm(TEST_MODEL, "tester"), tools=get_default_tools(enable_browser=False))
+    msg = (
+        "You are the TESTER. Write the automated tests for the brief below BEFORE any code exists. "
+        "A separate builder will write the code afterwards and is not allowed to change your tests. "
+        "Rules:\n"
+        "- Change files ONLY under tests/. Never edit app/, docs/, pyproject.toml or anything else.\n"
+        "- Test what the BRIEF requires, not what you guess the code will do. Use the brief's examples, "
+        "and add the edge cases a wrong implementation would get wrong: near-misses that must be allowed "
+        "and unusual forms that must still be denied.\n"
+        "- Every acceptance criterion AC-n gets at least one test named test_acN_<what>.\n"
+        "- Each test must check the exact expected result (status, body, rule ID). Never accept "
+        "several outcomes, e.g. `status in (200, 403)`.\n"
+        "- Hypothesis is available for property-based tests; use it where many inputs of one shape "
+        "must behave the same.\n"
+        "- Follow AGENTS.md and tests/helpers.py. Import the new rule's module only if the plan names it.\n"
+        "- Run your tests: tests that need the new code are expected to FAIL now; that is correct. "
+        "Fix only errors in the tests themselves. Do not write the feature code.\n"
+        "Python tools may need installing (e.g. `pip install uv` then `uv run pytest -q`). "
+        "Do not commit or push. Finish with the list of test names and the AC each covers.\n\n"
+        f"## Brief\n{record['brief_text']}\n\n## Approved plan (for names and file paths)\n{plan}"
+    )
+    stage = run_stage("test", tester, repo, run_dir, msg, TEST_BUDGET_USD, hook_config=hooks)
+    record["test_stage"] = stage
+    outside = changed_paths(repo, "HEAD", "tests/", inside=False)
+    files = [p for p in changed_paths(repo, "HEAD", "tests/") if p.endswith(".py")]
+    record["tests"] = {"files": files, "changed_outside_tests": outside}
+    if stage["over_budget"] or stage["stopped"]:
+        record["status"] = "over_budget" if stage["over_budget"] else "test_error"
+        return False
+    if outside:
+        record["status"] = "tester_out_of_scope"
+        return False
+    if not files:
+        record["status"] = "no_tests_written"
+        return False
+
+    # Test-first check: run the new tests before any code exists.
+    before = run_pytest_junit(repo, run_dir / "tests-before-code.xml", files)
+    names = list(before["outcomes"])
+    criteria = sorted(set(re.findall(r"\*\*AC-(\d+)\*\*", record["brief_text"])), key=int)
+    record["tests"].update({
+        "count": len(names),
+        "failed_before_code": sorted(n for n, o in before["outcomes"].items() if o == "failed"),
+        "passed_before_code": sorted(n for n, o in before["outcomes"].items() if o == "passed"),
+        "criteria_without_test": [f"AC-{n}" for n in criteria
+                                  if not any(re.match(rf"test_ac{n}(?!\d)", t) for t in names)],
+    })
+    git(repo, "add", "--", *files)
+    git(repo, "commit", "-q", "-m",
+        f"factory tests: {Path(record['brief']).stem}\n\n"
+        "Written by the tester before the code.\n\n"
+        f"Factory-Run: {record['run_id']}\nApproved-By: {record['approval']['by']}")
+    record["tests"]["commit"] = git(repo, "rev-parse", "HEAD")
+    t = record["tests"]
+    print(f"Tester: {t['count']} tests in {', '.join(files)}; {len(t['failed_before_code'])} fail before code "
+          f"(expected), {len(t['passed_before_code'])} already pass; AC without test: "
+          f"{', '.join(t['criteria_without_test']) or 'none'}. Cost ${stage['cost_usd']}.")
+    save_record(run_dir, record)
+    return True
+
+
 def keep_partial_work(repo: Path, record: dict) -> None:
     """Commit unfinished work to the local run branch (never pushed), so main stays clean."""
     if git(repo, "status", "--porcelain"):
@@ -391,6 +519,7 @@ def open_pr(repo: Path, record: dict, plan: str) -> None:
     """Host-side: push the branch and open a PR. Uses the gh-factory login, never the agent."""
     git(repo, "push", "-q", "-u", "origin", record["branch"])
     p, b = record["plan_stage"], record["build_stage"]
+    t_stage, t = record.get("test_stage", {}), record.get("tests", {})
     body = (
         f"Built by the factory from `{record['brief']}`.\n\n"
         "| | |\n|---|---|\n"
@@ -401,9 +530,15 @@ def open_pr(repo: Path, record: dict, plan: str) -> None:
         f"{' (self-approved: same person started the run)' if record['approval'].get('self_approval') else ''} |\n"
         f"| Planned on | `{record['start_commit'][:7]}`"
         f"{' (main has moved since: update the branch and let CI re-test)' if record.get('main_moved_since_plan') else ''} |\n"
-        f"| Models | plan `{record['models']['plan']}`, build `{record['models']['build']}` |\n"
-        f"| Cost | plan ${p['cost_usd']}, build ${b['cost_usd']} |\n"
-        f"| Host tests | {' '.join(record['host_tests']['tail'])} |\n\n"
+        f"| Models | plan `{record['models']['plan']}`, test `{record['models'].get('test', '-')}`, build `{record['models']['build']}` |\n"
+        f"| Cost | plan ${p['cost_usd']}, tests ${t_stage.get('cost_usd', '-')}, build ${b['cost_usd']} |\n"
+        f"| Tests written first | {t.get('count', '-')} tests in commit `{t.get('commit', '')[:7]}`; "
+        f"{len(t.get('failed_before_code', []))} failed before the code existed, "
+        f"{len(t.get('passed_before_code', []))} already passed |\n"
+        f"| AC without a test | {', '.join(t.get('criteria_without_test', [])) or 'none'} |\n"
+        f"| Builder changed tests | {'yes' if record.get('builder_changed_tests') else 'no'} |\n"
+        f"| Host tests | {' '.join(record['host_tests']['tail'])} |\n"
+        f"| Coverage of app/ | {str(record.get('coverage')) + '%' if record.get('coverage') is not None else 'n/a'} |\n\n"
         f"<details><summary>Approved plan</summary>\n\n{plan}\n</details>\n\n"
         "Needs human review before merge.\n"
     )

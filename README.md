@@ -7,8 +7,11 @@ Lean AI software factory (test). Turns a reviewed brief into a reviewed PR on th
 2. **Plan:** `uv run factory_run.py plan --repo ../provenant-test --brief briefs/NNN-name.md`
    - Runs in Docker with read-only planning tools (Opus). Writes `runs/<id>/PLAN.md`.
 3. **Approve:** `uv run factory_run.py approve --run <id>`. The approver is your GitHub login.
-4. **Build:** `uv run factory_run.py build --run <id>`
-   - The coding agent runs in Docker (Sonnet). The host runs the tests, commits, pushes `factory/<id>` and opens a PR.
+4. **Build:** `uv run factory_run.py build --run <id>`. Two agents run in Docker (Sonnet), in a fixed order:
+   - **Tester** writes the tests for every `AC-n` from the brief, before any code exists. It may change only `tests/`.
+     The host checks that, runs the new tests (those needing the new code should fail), and commits them first.
+   - **Builder** writes the code until all tests pass. It may not change `tests/` (host-checked).
+   - The host runs the full suite and coverage, commits the code, pushes `factory/<id>` and opens a PR (two commits: tests, then code).
 5. **Review and merge** the PR on GitHub after CI passes.
 
 ## Setup (each developer)
@@ -31,7 +34,7 @@ Lean AI software factory (test). Turns a reviewed brief into a reviewed PR on th
 
 ## Budget
 
-Each agent stage has a dollar limit: planning `FACTORY_PLAN_BUDGET_USD` (default `2.00`), building `FACTORY_BUILD_BUDGET_USD` (default `1.00`). `FACTORY_BUDGET_USD` sets both. OpenHands checks between steps, so a stage can go over by one model call.
+Each agent stage has a dollar limit: planning `FACTORY_PLAN_BUDGET_USD` (default `2.00`), tests `FACTORY_TEST_BUDGET_USD` (default `1.00`), building `FACTORY_BUILD_BUDGET_USD` (default `1.00`). `FACTORY_BUDGET_USD` sets all three. OpenHands checks between steps, so a stage can go over by one model call.
 A stopped stage does not crash the factory: the run is recorded as `over_budget` (plan: not approvable; build: no PR,
 unfinished work committed only to the local `factory/<run>` branch so main stays clean). Other stops are `plan_error` / `build_error`.
 
@@ -41,3 +44,15 @@ After `plan`, and again at `approve`, the factory prints a review: the plan's pa
 acceptance criteria (`AC-n`) the plan mentions (and which are missing), and a warning if planning used 80% or more of its budget.
 `approve` then asks you to type `approve`; anything else leaves the run unapproved. The approval records that you confirmed
 reading the plan and any criteria the plan left out.
+
+## Tester stage: what the host checks
+
+| Check | If it fails |
+|---|---|
+| The tester changed only files under `tests/` (a hook blocks other edits; the host re-checks, because the terminal could still write) | `tester_out_of_scope`, no build |
+| The tester wrote at least one test file | `no_tests_written`, no build |
+| New tests run before the code exists: which fail (expected for new behaviour) and which already pass (fine for "is allowed" cases, suspicious otherwise) | Recorded, shown in the PR |
+| Every `AC-n` has a `test_acN_…` test | Recorded, shown in the PR (a human decides) |
+| The builder left `tests/` unchanged | `builder_changed_tests`, no PR |
+
+Coverage of `app/` is recorded when the product repo has `pytest-cov`.
