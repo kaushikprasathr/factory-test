@@ -21,6 +21,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -51,7 +52,11 @@ IMAGE = "ghcr.io/openhands/agent-server:1.68.0-python"  # pinned, never "latest"
 PLAN_MODEL = "anthropic/claude-opus-5-5"
 BUILD_MODEL = "anthropic/claude-sonnet-5-5"
 # Hard stop per stage. OpenHands checks it between steps, so a stage can go over by one model call.
-BUDGET_USD = float(os.environ.get("FACTORY_BUDGET_USD", "1.00"))
+# Planning reads the whole knowledge base and writes a long plan, so it gets more than building.
+# FACTORY_BUDGET_USD sets both; FACTORY_PLAN_BUDGET_USD / FACTORY_BUILD_BUDGET_USD win over it.
+_ALL = os.environ.get("FACTORY_BUDGET_USD")
+PLAN_BUDGET_USD = float(os.environ.get("FACTORY_PLAN_BUDGET_USD", _ALL or "2.00"))
+BUILD_BUDGET_USD = float(os.environ.get("FACTORY_BUILD_BUDGET_USD", _ALL or "1.00"))
 REPO_IN_CONTAINER = "/workspace/repo"
 RUN_IN_CONTAINER = "/workspace/run"
 
@@ -108,7 +113,7 @@ def workspace(repo: Path, run_dir: Path) -> DockerWorkspace:
     )
 
 
-def run_stage(stage: str, agent: Agent, repo: Path, run_dir: Path, message: str) -> dict:
+def run_stage(stage: str, agent: Agent, repo: Path, run_dir: Path, message: str, budget: float) -> dict:
     """Run one agent stage in Docker; log every event; return metrics."""
     events_file = (run_dir / f"{stage}-events.jsonl").open("a")
     counts: dict[str, int] = {}
@@ -125,7 +130,7 @@ def run_stage(stage: str, agent: Agent, repo: Path, run_dir: Path, message: str)
             agent=agent,
             workspace=ws,
             callbacks=[on_event],
-            max_budget_per_run=BUDGET_USD,
+            max_budget_per_run=budget,
             tags={"stage": stage, "run": run_dir.name},
         )
         conv.set_confirmation_policy(NeverConfirm())
@@ -147,7 +152,7 @@ def run_stage(stage: str, agent: Agent, repo: Path, run_dir: Path, message: str)
             "completion_tokens": usage.completion_tokens if usage else None,
             "cache_read_tokens": usage.cache_read_tokens if usage else None,
             "event_counts": counts,
-            "budget_usd": BUDGET_USD,
+            "budget_usd": budget,
             "over_budget": bool(stop and (stop["code"] == "MaxBudgetReached" or "budget" in stop["detail"].lower())),
             "stopped": stop,
         }
@@ -206,7 +211,7 @@ def cmd_plan(args: argparse.Namespace) -> None:
         "repository, and follow them. The plan must include updating "
         f"docs/features/{brief.stem}.md.\n\n{record['brief_text']}"
     )
-    record["plan_stage"] = run_stage("plan", planner, repo, run_dir, msg)
+    record["plan_stage"] = run_stage("plan", planner, repo, run_dir, msg, PLAN_BUDGET_USD)
 
     # Enforcement check: the planning stage must not have changed the repo.
     changed = git(repo, "status", "--porcelain")
@@ -219,15 +224,47 @@ def cmd_plan(args: argparse.Namespace) -> None:
         record["status"] = "plan_error"
     else:
         record["status"] = "awaiting_approval"
+    plan_file = run_dir / "PLAN.md"
+    plan_text = plan_file.read_text() if plan_file.exists() else ""
+    record["plan_review"] = plan_review(record, plan_text)
     save_record(run_dir, record)
 
-    plan_file = run_dir / "PLAN.md"
-    print(plan_file.read_text() if plan_file.exists() else "(no PLAN.md written)")
+    print(plan_text or "(no PLAN.md written)")
     print(f"\nRun: {run_id}  status: {record['status']}  plan stage: {record['plan_stage']}")
+    print_review(run_dir, record)
     if record["status"] == "awaiting_approval":
-        print(f"Approve with: uv run factory_run.py approve --run {run_id}")
+        print(f"Read the plan, then approve with: uv run factory_run.py approve --run {run_id}")
     else:
-        print("Not approvable. Fix the cause (e.g. raise FACTORY_BUDGET_USD or shrink the brief) and plan again.")
+        print("Not approvable. Fix the cause (e.g. raise FACTORY_PLAN_BUDGET_USD or shrink the brief) and plan again.")
+
+
+def plan_review(record: dict, plan: str) -> dict:
+    """Facts a human should see before approving: criteria coverage and spend."""
+    criteria = sorted(set(re.findall(r"\*\*AC-(\d+)\*\*", record.get("brief_text", ""))), key=int)
+    missing = [f"AC-{n}" for n in criteria if not re.search(rf"\bAC-{n}(?!\d)", plan)]
+    stage = record.get("plan_stage", {})
+    budget = stage.get("budget_usd") or 0
+    return {
+        "criteria": [f"AC-{n}" for n in criteria],
+        "missing_in_plan": missing,
+        "plan_lines": len(plan.splitlines()),
+        "cost_share_of_budget": round(stage.get("cost_usd", 0) / budget, 2) if budget else None,
+    }
+
+
+def print_review(run_dir: Path, record: dict) -> None:
+    r = record.get("plan_review") or plan_review(record, (run_dir / "PLAN.md").read_text())
+    print(f"\n--- Review before approving ---\nPlan: {run_dir / 'PLAN.md'} ({r['plan_lines']} lines)")
+    if r["criteria"]:
+        covered = [c for c in r["criteria"] if c not in r["missing_in_plan"]]
+        print(f"Acceptance criteria in the plan: {len(covered)}/{len(r['criteria'])}"
+              + (f"  MISSING: {', '.join(r['missing_in_plan'])}" if r["missing_in_plan"] else "  (all covered)"))
+    else:
+        print("Acceptance criteria: the brief has no numbered AC-n (older brief format); check coverage by eye.")
+    share = r.get("cost_share_of_budget")
+    if share is not None and share >= 0.8:
+        print(f"Warning: planning used {share:.0%} of its budget. Next time consider a higher FACTORY_PLAN_BUDGET_USD.")
+    print("Check: every criterion has a test, rule ID and priority are free, overlaps with existing rules are handled, scope matches the brief.")
 
 
 def github_identity() -> dict:
@@ -251,6 +288,13 @@ def cmd_approve(args: argparse.Namespace) -> None:
     if record["status"] != "awaiting_approval":
         sys.exit(f"Run is {record['status']}, not awaiting approval.")
     plan = (run_dir / "PLAN.md").read_text()
+    print_review(run_dir, record)
+    missing = (record.get("plan_review") or {}).get("missing_in_plan") or []
+    if missing:
+        print(f"The plan does not mention {', '.join(missing)}. Approving means building without them.")
+    answer = input("Have you read the plan? Type 'approve' to approve it: ").strip().lower()
+    if answer != "approve":
+        sys.exit("Not approved.")
     who = github_identity()
     # Anyone may approve, including the person who started the run; who approved is always recorded.
     self_approval = who["id"] == record["started_by"]["id"]
@@ -261,6 +305,8 @@ def cmd_approve(args: argparse.Namespace) -> None:
         "source": "gh api user",
         "at": now(),
         "plan_sha256": __import__("hashlib").sha256(plan.encode()).hexdigest(),
+        "confirmed_read_plan": True,
+        "criteria_missing_in_plan": missing,
     }
     record["status"] = "approved"
     save_record(run_dir, record)
@@ -300,7 +346,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         "Follow AGENTS.md. Do not commit, push, or create files outside the repository.\n\n"
         f"## Brief\n{record['brief_text']}\n\n## Approved plan\n{plan}"
     )
-    record["build_stage"] = run_stage("build", builder, repo, run_dir, msg)
+    record["build_stage"] = run_stage("build", builder, repo, run_dir, msg, BUILD_BUDGET_USD)
 
     # Host-side verification and commit: the agent never commits.
     test = subprocess.run(
