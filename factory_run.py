@@ -248,7 +248,8 @@ def cmd_plan(args: argparse.Namespace) -> None:
 def plan_review(record: dict, plan: str) -> dict:
     """Facts a human should see before approving: criteria coverage and spend."""
     criteria = sorted(set(re.findall(r"\*\*AC-(\d+)\*\*", record.get("brief_text", ""))), key=int)
-    missing = [f"AC-{n}" for n in criteria if not re.search(rf"\bAC-{n}(?!\d)", plan)]
+    mentioned = mentioned_criteria(plan)
+    missing = [f"AC-{n}" for n in criteria if int(n) not in mentioned]
     stage = record.get("plan_stage", {})
     budget = stage.get("budget_usd") or 0
     return {
@@ -257,6 +258,15 @@ def plan_review(record: dict, plan: str) -> dict:
         "plan_lines": len(plan.splitlines()),
         "cost_share_of_budget": round(stage.get("cost_usd", 0) / budget, 2) if budget else None,
     }
+
+
+def mentioned_criteria(text: str) -> set[int]:
+    """AC numbers a plan mentions: "AC-3", a test name "test_ac3_...", or a range "AC-1 to AC-10"."""
+    found = {int(n) for n in re.findall(r"\bAC-(\d+)(?!\d)", text)}
+    found |= {int(n) for n in re.findall(r"\btest_ac(\d+)(?!\d)", text)}
+    for a, b in re.findall(r"\bAC-(\d+)\s*(?:to|-|–|—|\.\.)\s*AC-(\d+)\b", text):
+        found |= set(range(int(a), int(b) + 1))
+    return found
 
 
 def print_review(run_dir: Path, record: dict) -> None:
@@ -374,6 +384,7 @@ def cmd_build(args: argparse.Namespace) -> None:
     )
     record["host_tests"] = {"exit_code": test.returncode, "tail": test.stdout.strip().splitlines()[-1:]}
     record["coverage"] = coverage_percent(repo)
+    record["tests"]["cases_after_build"] = collected_cases(repo, record["tests"]["files"])
     record["changed_files"] = git(repo, "status", "--porcelain").splitlines()
     if record["builder_changed_tests"]:
         record["status"] = "builder_changed_tests"
@@ -430,6 +441,14 @@ def run_pytest_junit(repo: Path, out: Path, files: list[str]) -> dict:
     return {"exit_code": proc.returncode, "tail": proc.stdout.strip().splitlines()[-1:], "outcomes": outcomes}
 
 
+def collected_cases(repo: Path, files: list[str]) -> int | None:
+    """Number of test cases pytest collects (parametrised cases counted separately)."""
+    proc = subprocess.run(["uv", "run", "--quiet", "pytest", "-q", "--collect-only", *files],
+                          cwd=repo, capture_output=True, text=True)
+    m = re.search(r"(\d+) tests? collected", proc.stdout)
+    return int(m.group(1)) if m else None
+
+
 def coverage_percent(repo: Path) -> float | None:
     """Line coverage of app/ for the whole suite, if pytest-cov is installed in the product repo."""
     proc = subprocess.run(["uv", "run", "--quiet", "pytest", "-q", "--cov=app", "--cov-report=term"],
@@ -481,13 +500,22 @@ def run_tester(repo: Path, run_dir: Path, record: dict, plan: str) -> bool:
         return False
 
     # Test-first check: run the new tests before any code exists.
+    # Test names come from the files themselves, so the AC check works even when the tests
+    # cannot be imported yet (e.g. they import the rule module the builder will create).
+    names = sorted({n for f in files for n in re.findall(r"^\s*(?:async\s+)?def (test_\w+)",
+                                                         (repo / f).read_text(), re.M)})
     before = run_pytest_junit(repo, run_dir / "tests-before-code.xml", files)
-    names = list(before["outcomes"])
+    outcomes = {n: o for n, o in before["outcomes"].items() if n.split("[")[0] in names}
+    import_error = not outcomes and before["exit_code"] != 0
     criteria = sorted(set(re.findall(r"\*\*AC-(\d+)\*\*", record["brief_text"])), key=int)
     record["tests"].update({
         "count": len(names),
-        "failed_before_code": sorted(n for n, o in before["outcomes"].items() if o == "failed"),
-        "passed_before_code": sorted(n for n, o in before["outcomes"].items() if o == "passed"),
+        "import_error_before_code": import_error,
+        "failed_before_code": names if import_error else
+            sorted({n.split("[")[0] for n, o in outcomes.items() if o == "failed"}),
+        "passed_before_code": [] if import_error else
+            sorted({n.split("[")[0] for n, o in outcomes.items() if o == "passed"}
+                   - {n.split("[")[0] for n, o in outcomes.items() if o == "failed"}),
         "criteria_without_test": [f"AC-{n}" for n in criteria
                                   if not any(re.match(rf"test_ac{n}(?!\d)", t) for t in names)],
     })
@@ -498,8 +526,9 @@ def run_tester(repo: Path, run_dir: Path, record: dict, plan: str) -> bool:
         f"Factory-Run: {record['run_id']}\nApproved-By: {record['approval']['by']}")
     record["tests"]["commit"] = git(repo, "rev-parse", "HEAD")
     t = record["tests"]
-    print(f"Tester: {t['count']} tests in {', '.join(files)}; {len(t['failed_before_code'])} fail before code "
-          f"(expected), {len(t['passed_before_code'])} already pass; AC without test: "
+    note = " (the test file cannot import the new code yet, so all fail)" if t["import_error_before_code"] else ""
+    print(f"Tester: {t['count']} test functions in {', '.join(files)}; {len(t['failed_before_code'])} fail before code"
+          f"{note}, {len(t['passed_before_code'])} already pass; AC without test: "
           f"{', '.join(t['criteria_without_test']) or 'none'}. Cost ${stage['cost_usd']}.")
     save_record(run_dir, record)
     return True
@@ -532,7 +561,7 @@ def open_pr(repo: Path, record: dict, plan: str) -> None:
         f"{' (main has moved since: update the branch and let CI re-test)' if record.get('main_moved_since_plan') else ''} |\n"
         f"| Models | plan `{record['models']['plan']}`, test `{record['models'].get('test', '-')}`, build `{record['models']['build']}` |\n"
         f"| Cost | plan ${p['cost_usd']}, tests ${t_stage.get('cost_usd', '-')}, build ${b['cost_usd']} |\n"
-        f"| Tests written first | {t.get('count', '-')} tests in commit `{t.get('commit', '')[:7]}`; "
+        f"| Tests written first | {t.get('count', '-')} test functions ({t.get('cases_after_build', '-')} cases) in commit `{t.get('commit', '')[:7]}`; "
         f"{len(t.get('failed_before_code', []))} failed before the code existed, "
         f"{len(t.get('passed_before_code', []))} already passed |\n"
         f"| AC without a test | {', '.join(t.get('criteria_without_test', [])) or 'none'} |\n"
