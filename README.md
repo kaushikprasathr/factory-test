@@ -31,6 +31,13 @@ Lean AI software factory (test). Turns a reviewed brief into a reviewed PR on th
 
 ## Budget
 
-Each agent stage stops at `FACTORY_BUDGET_USD` (default `1.00`). OpenHands checks between steps, so a stage can go over by one model call.
+Each agent stage has a dollar limit: planning `FACTORY_PLAN_BUDGET_USD` (default `2.00`), building `FACTORY_BUILD_BUDGET_USD` (default `1.00`). `FACTORY_BUDGET_USD` sets both. OpenHands checks between steps, so a stage can go over by one model call.
 A stopped stage does not crash the factory: the run is recorded as `over_budget` (plan: not approvable; build: no PR,
 unfinished work committed only to the local `factory/<run>` branch so main stays clean). Other stops are `plan_error` / `build_error`.
+
+## Reviewing a plan
+
+After `plan`, and again at `approve`, the factory prints a review: the plan's path and length, how many of the brief's
+acceptance criteria (`AC-n`) the plan mentions (and which are missing), and a warning if planning used 80% or more of its budget.
+`approve` then asks you to type `approve`; anything else leaves the run unapproved. The approval records that you confirmed
+reading the plan and any criteria the plan left out.
