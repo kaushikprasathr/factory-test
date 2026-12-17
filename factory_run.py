@@ -96,6 +96,37 @@ def open_prs(repo: Path) -> list[dict] | None:
     ]
 
 
+def builds_on(brief_text: str) -> list[str]:
+    """Feature IDs from the brief's front matter `builds_on: [...]` (stems or docs/features paths; 'none' = independent)."""
+    m = re.search(r"^builds_on:\s*\[(.*?)\]\s*$", brief_text, re.M)
+    if not m:
+        return []
+    items = [x.strip().strip("'\"") for x in m.group(1).split(",")]
+    return [Path(x).stem for x in items if x and x.lower() != "none"]
+
+
+def plan_blockers(repo: Path, brief_text: str, in_flight: list[dict] | None, me: str, parallel: bool) -> list[str]:
+    """Reasons not to plan yet: a feature this brief builds on is not merged, or I already have an open code PR."""
+    problems = []
+    for feature in builds_on(brief_text):
+        if (repo / "docs" / "features" / f"{feature}.md").is_file():
+            continue
+        where = [p for p in in_flight or [] if f"docs/features/{feature}.md" in p["files"]]
+        problems.append(
+            f"This brief builds on '{feature}', which is not on main"
+            + (f": it is still in open PR #{where[0]['number']} ({where[0]['url']}). Merge that PR first."
+               if where else ". Check the builds_on list in the brief.")
+        )
+    mine = [p for p in in_flight or [] if p["author"] == me and p["branch"].startswith("factory/")]
+    if mine and not parallel:
+        p = mine[0]
+        problems.append(
+            f"You already have an open factory code PR #{p['number']} ({p['url']}). Merge it first, "
+            "or, if the two features are independent, plan again with --parallel."
+        )
+    return problems
+
+
 def in_flight_text(prs: list[dict]) -> str:
     """Short summary of open PRs, shown to the founder and given to the planner."""
     lines = []
@@ -213,6 +244,10 @@ def cmd_plan(args: argparse.Namespace) -> None:
     elif in_flight:
         print(f"Work in flight (open PRs, not on main yet):\n{in_flight_text(in_flight)}\n"
               "The planner is told to avoid clashing with these. Merging them first is simplest.\n")
+    started_by = github_identity()
+    blockers = plan_blockers(repo, brief.read_text(), in_flight, started_by["login"], args.parallel)
+    if blockers:
+        sys.exit("Not planning (nothing was spent):\n- " + "\n- ".join(blockers))
 
     run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
     run_dir = RUNS / run_id
@@ -229,7 +264,8 @@ def cmd_plan(args: argparse.Namespace) -> None:
         "agent": "openhands-sdk 1.68.0",
         "image": IMAGE,
         "models": {"plan": PLAN_MODEL, "test": TEST_MODEL, "build": BUILD_MODEL},
-        "started_by": github_identity(),
+        "started_by": started_by,
+        "parallel_override": args.parallel,
         "open_prs_at_plan": in_flight,
         "created_at": now(),
         "status": "planning",
@@ -630,6 +666,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("plan"); a.add_argument("--brief", required=True); a.add_argument("--repo", required=True)
+    a.add_argument("--parallel", action="store_true",
+                   help="plan even though you have an open factory code PR (only for independent features)")
     a = sub.add_parser("approve"); a.add_argument("--run", required=True)
     a = sub.add_parser("build"); a.add_argument("--run", required=True)
     args = p.parse_args()

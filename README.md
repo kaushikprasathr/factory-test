@@ -29,6 +29,10 @@ Lean AI software factory (test). Turns a reviewed brief into a reviewed PR on th
 - The brief must be committed in the product repo.
 - No build without an approval of that exact plan (hash check). Anyone may approve, including the person who started the run. The approver's GitHub login and ID, and whether it was a self-approval, are recorded on the run and shown in the PR.
 - Before planning, the factory lists open PRs on the product repo (work not on main yet). The founder sees them, the planner is told not to reuse their names, IDs, numbers or new files, and the run and PR record which PRs were open.
+- `plan` refuses (before spending anything) when:
+  - the brief's `builds_on` lists a feature whose `docs/features/<id>.md` is not on main yet (it names the open PR that adds it);
+  - you already have an open factory code PR. If the features are independent, re-run with `--parallel` (recorded on the run).
+  Other founders' open PRs only produce a warning.
 - If main moved since planning, the build still runs from the planned commit. GitHub then requires the PR to be updated, and CI re-tests the combined code.
 - The agent never gets the GitHub token. The host does all Git and GitHub work.
 - Run records are in `runs/<id>/` (gitignored). They will move to Supabase.
