@@ -80,6 +80,31 @@ def gh_env() -> dict:
     return {**os.environ, "GH_CONFIG_DIR": str(GH_CONFIG_DIR)}
 
 
+def open_prs(repo: Path) -> list[dict] | None:
+    """Open PRs on the product repo: work in flight that main does not show yet. None if GitHub can't be read."""
+    proc = subprocess.run(
+        ["gh", "pr", "list", "--state", "open", "--limit", "50",
+         "--json", "number,title,author,headRefName,files,url"],
+        cwd=repo, env=gh_env(), capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    return [
+        {"number": p["number"], "title": p["title"], "author": (p.get("author") or {}).get("login"),
+         "branch": p["headRefName"], "url": p["url"], "files": [f["path"] for f in p.get("files") or []]}
+        for p in json.loads(proc.stdout or "[]")
+    ]
+
+
+def in_flight_text(prs: list[dict]) -> str:
+    """Short summary of open PRs, shown to the founder and given to the planner."""
+    lines = []
+    for p in prs:
+        files = ", ".join(p["files"][:8]) + (" …" if len(p["files"]) > 8 else "")
+        lines.append(f"- PR #{p['number']} by {p['author']} ({p['branch']}): {p['title']}\n  changes: {files or '(no files)'}")
+    return "\n".join(lines)
+
+
 def ensure_current(repo: Path, what: str) -> str:
     """Refuse to run unless `repo` is clean, on main, and equal to origin/main. Returns HEAD."""
     git(repo, "fetch", "-q", "origin")
@@ -182,6 +207,13 @@ def cmd_plan(args: argparse.Namespace) -> None:
                       capture_output=True).returncode != 0:
         sys.exit("The brief is not committed on main. Add it through a reviewed PR first.")
 
+    in_flight = open_prs(repo)
+    if in_flight is None:
+        print("Warning: could not list open PRs on GitHub; the planner will not know about work in flight.")
+    elif in_flight:
+        print(f"Work in flight (open PRs, not on main yet):\n{in_flight_text(in_flight)}\n"
+              "The planner is told to avoid clashing with these. Merging them first is simplest.\n")
+
     run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
     run_dir = RUNS / run_id
     run_dir.mkdir(parents=True)
@@ -198,6 +230,7 @@ def cmd_plan(args: argparse.Namespace) -> None:
         "image": IMAGE,
         "models": {"plan": PLAN_MODEL, "test": TEST_MODEL, "build": BUILD_MODEL},
         "started_by": github_identity(),
+        "open_prs_at_plan": in_flight,
         "created_at": now(),
         "status": "planning",
     }
@@ -216,7 +249,15 @@ def cmd_plan(args: argparse.Namespace) -> None:
         f"Write the plan only to {plan_path}. List any assumptions explicitly. "
         "First read AGENTS.md, then docs/knowledge/, docs/decisions/ and docs/features/ in the "
         "repository, and follow them. The plan must include updating "
-        f"docs/features/{brief.stem}.md.\n\n{record['brief_text']}"
+        f"docs/features/{brief.stem}.md.\n\n"
+        + (
+            "Work in flight: these open pull requests are NOT on main yet, so you cannot see their code. "
+            "Do not reuse the names, IDs, numbers or new files they introduce; where your change touches "
+            "the same files, say so in the plan under Assumptions.\n"
+            f"{in_flight_text(in_flight)}\n\n"
+            if in_flight else ""
+        )
+        + record["brief_text"]
     )
     record["plan_stage"] = run_stage("plan", planner, repo, run_dir, msg, PLAN_BUDGET_USD)
 
@@ -557,6 +598,7 @@ def open_pr(repo: Path, record: dict, plan: str) -> None:
         f"| Started by | @{record['started_by']['login']} |\n"
         f"| Plan approved by | @{record['approval']['by']} at {record['approval']['at']}"
         f"{' (self-approved: same person started the run)' if record['approval'].get('self_approval') else ''} |\n"
+        f"| Open PRs when planned | {', '.join('#' + str(x['number']) for x in record.get('open_prs_at_plan') or []) or 'none'} |\n"
         f"| Planned on | `{record['start_commit'][:7]}`"
         f"{' (main has moved since: update the branch and let CI re-test)' if record.get('main_moved_since_plan') else ''} |\n"
         f"| Models | plan `{record['models']['plan']}`, test `{record['models'].get('test', '-')}`, build `{record['models']['build']}` |\n"
