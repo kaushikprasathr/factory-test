@@ -1,0 +1,70 @@
+"""Whole `fix` rounds with fake agents. Pushes go to a temporary local repo."""
+import argparse
+import types
+
+import pytest
+
+import factory_run as f
+
+GOOD_TEST = {"tests/test_fix.py": "def test_fix_x():\n    assert 1 + 1 == 2\n"}
+LINT_TEST = {"tests/test_fix.py": "import os\n\n\ndef test_fix_x():\n    assert 1 + 1 == 2\n"}
+GOOD = {"app/extra.py": "VALUE = 1\n"}
+LINT = {"app/extra.py": "import os\n\nVALUE = 1\n"}
+FINDING = {"id": "F1", "kind": "note", "source": "test", "title": "x", "text": "x", "body": "x", "path": "x", "line": 1}
+
+
+@pytest.fixture
+def fix(product, agents, tmp_path, monkeypatch):
+    origin = tmp_path / "origin.git"
+    f.git(product, "clone", "-q", "--bare", str(product), str(origin))
+    f.git(product, "remote", "add", "origin", str(origin))
+    f.git(product, "fetch", "-q", "origin")
+    f.git(product, "checkout", "-q", "-b", "feat")
+    comments = []
+
+    def gh_json(repo, *args):
+        if args[0] == "repo":
+            return {"nameWithOwner": "x/y"}
+        return {"number": 1, "state": "OPEN", "headRefName": "feat", "headRefOid": "x", "isCrossRepository": False,
+                "title": "t", "url": "u", "files": [], "comments": [], "commits": []}
+
+    monkeypatch.setattr(f, "gh_json", gh_json)
+    monkeypatch.setattr(f, "github_identity", lambda: {"login": "tester", "id": 1})
+    monkeypatch.setattr(f, "collect_findings", lambda repo, pr: [FINDING])
+    monkeypatch.setattr(f, "pick_findings", lambda findings: findings)
+    monkeypatch.setattr(f, "findings_text", lambda findings: "F1: x")
+    monkeypatch.setattr(f, "resolve_threads", lambda repo, rec: rec.update(threads_resolved=[]))
+    monkeypatch.setattr(f, "post_fix_comment", lambda repo, rec: comments.append(rec["round"]))
+
+    def go(test, code):
+        f.git(product, "push", "-q", "origin", "feat")
+        before = f.git(origin, "rev-parse", "feat")
+        agents.script = {"fixtest": list(test), "fix": list(code)}
+        try:
+            f.cmd_fix(argparse.Namespace(repo=str(product), pr=1))
+        except SystemExit:
+            pass
+        rec = f.load_record(next(f.RUNS.iterdir()))
+        return rec["status"], agents.calls, f.git(origin, "rev-parse", "feat") != before
+
+    return types.SimpleNamespace(go=go, repo=product, comments=comments)
+
+
+@pytest.mark.parametrize("test, code, status, calls", [
+    pytest.param([GOOD_TEST], [GOOD], "pushed", ["fixtest", "fix"], id="clean"),
+    pytest.param([LINT_TEST, GOOD_TEST], [GOOD], "pushed", ["fixtest", "fixtest", "fix"], id="tester-fixes-ruff"),
+    pytest.param([GOOD_TEST], [LINT, GOOD], "pushed", ["fixtest", "fix", "fix"], id="fixer-fixes-ruff"),
+    pytest.param([LINT_TEST, LINT_TEST], [], "tester_code_check_failed", ["fixtest", "fixtest"], id="tester-fails-twice"),
+    pytest.param([GOOD_TEST], [LINT, LINT], "code_check_failed", ["fixtest", "fix", "fix"], id="fixer-fails-twice"),
+])
+def test_fix_round(fix, test, code, status, calls):
+    pushed = status == "pushed"
+    assert fix.go(test, code) == (status, calls, pushed)
+    assert fix.comments == ([1] if pushed else [])
+
+
+def test_old_problem_does_not_block_the_round(fix):
+    (fix.repo / "app" / "old.py").write_text("import os\n")
+    f.git(fix.repo, "add", "-A")
+    f.git(fix.repo, "commit", "-qm", "old problem")
+    assert fix.go([GOOD_TEST], [GOOD]) == ("pushed", ["fixtest", "fix"], True)

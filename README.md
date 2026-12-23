@@ -51,6 +51,7 @@ Lean AI software factory (test). It turns a reviewed brief into a reviewed PR on
    git config --local --add credential.https://github.com.helper '!GH_CONFIG_DIR=$HOME/.config/gh-factory gh auth git-credential'
    ```
 6. Check everything with `uv run factory_run.py smoke` (about 1 minute). It checks that the seat login works in Docker, that the tester can write in `tests/`, and that it is blocked elsewhere.
+   - `uv run factory_run.py smoke --retry` makes a real agent do one retry: the factory plants an unused import after the builder's first try and checks that the builder removes it. Run it after changing the retry or the agents' limits.
 
 ## Guarantees enforced by the script
 - **Up to date:** the factory and product checkouts must equal `origin/main`, so everyone runs the latest factory.
@@ -107,3 +108,7 @@ Coverage of `app/` is recorded when the product repo has `pytest-cov`.
 
 ## History
 Until Dec 20, 2026 the agents ran on the OpenHands SDK with an API key. See `docs/HOW-WE-GOT-HERE.md`.
+
+## Testing the factory itself
+- **On every PR (no seat usage):** `uv run pytest -q` runs whole builds and fix rounds with scripted fake agents on a tiny temporary product repo. It checks when the factory stops, retries, builds again, opens a PR or pushes. GitHub runs it too (`.github/workflows/ci.yml`).
+- **After adding a tool or changing a stage:** do one real run with a small brief. The fake agents can't show how real agents behave.
