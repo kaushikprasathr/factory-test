@@ -326,6 +326,8 @@ def run_with_retry(stage: str, model: str, repo: Path, run_dir: Path, message: s
 
 def cmd_smoke(args: argparse.Namespace) -> None:
     """Cheap check before a real run: the seat login works in Docker and the tester's write limit holds."""
+    if args.retry:
+        return cmd_smoke_retry()
     import shutil
     import tempfile
     tmp = Path(tempfile.mkdtemp(prefix="factory-smoke-"))
@@ -350,6 +352,74 @@ def cmd_smoke(args: argparse.Namespace) -> None:
     if not (r["status"] == "finished" and ok_written and blocked and shell_blocked):
         sys.exit("Smoke test FAILED: see above and " + str(run_dir))
     print("Smoke test passed.")
+
+
+def cmd_smoke_retry() -> None:
+    """One real retry: a real builder, a problem planted behind its back, and the check that it cleans up.
+
+    Agents run ruff themselves, so a retry almost never happens in a normal run. Here the host adds an unused
+    import after the builder's first try. Everything happens in a temporary repo; nothing is pushed.
+    """
+    import shutil
+    import tempfile
+    tmp = Path(tempfile.mkdtemp(prefix="factory-smoke-retry-"))
+    run_dir = RUNS / f"smoke-retry-{dt.datetime.now():%Y%m%d-%H%M%S}"
+    run_dir.mkdir(parents=True)
+    try:
+        write_tiny_product(tmp)
+        (tmp / "tests" / "test_extra.py").write_text(
+            "from app.extra import double\n\n\ndef test_double():\n    assert double(4) == 8\n")
+        git(tmp, "add", "-A")
+        git(tmp, "commit", "-q", "-m", "tests")
+        since = git(tmp, "rev-parse", "HEAD")
+        code = tmp / "app" / "extra.py"
+        planted = False
+
+        def find_problem() -> str | None:
+            nonlocal planted
+            if not planted and code.exists():
+                code.write_text("import os\n" + code.read_text())
+                planted = True
+            return tests_and_code_problem(tmp, since)
+
+        msg = ("Create app/extra.py with a function double(n) that returns n * 2, so that tests/test_extra.py "
+               "passes. Do not edit anything under tests/. Run the tests with `uv run pytest -q` (only `uv run ...` "
+               f"commands are allowed). {BUILDER_CHECK} Finish with one line saying what you did.")
+        r = run_with_retry("build", BUILD_MODEL, tmp, run_dir, msg, 0.30, find_problem)
+        checks = {
+            "Builder finished": r["status"] == "finished",
+            "The planted problem was sent back": planted and "F401" in (r["retry"] or ""),
+            "The retry removed it": code.exists() and "import os" not in code.read_text(),
+            "Tests and ruff pass, tests/ unchanged": tests_and_code_problem(tmp, since) is None
+            and not changed_paths(tmp, since, "tests/"),
+        }
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(json.dumps({k: r[k] for k in ("status", "seconds", "cost_usd", "turns", "permission_denials",
+                                        "seat_limit_hit", "stopped", "reply")}, indent=2))
+    print("\n" + "\n".join(f"{name}: {ok}" for name, ok in checks.items()))
+    if not all(checks.values()):
+        sys.exit("Retry smoke test FAILED: see above and " + str(run_dir))
+    print("Retry smoke test passed.")
+
+
+def write_tiny_product(repo: Path) -> None:
+    """A minimal product repo with pytest and ruff, for the smoke test and the factory's own tests."""
+    (repo / "app").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / "app" / "__init__.py").write_text("")
+    (repo / "tests" / "test_existing.py").write_text("def test_existing():\n    assert 1 + 1 == 2\n")
+    (repo / ".gitignore").write_text(".venv/\n__pycache__/\n.pytest_cache/\n.ruff_cache/\n")
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "tiny-product"\nversion = "0"\nrequires-python = ">=3.11"\n\n'
+        '[dependency-groups]\ndev = ["pytest>=8", "ruff>=0.17.8"]\n\n'
+        '[tool.pytest.ini_options]\npythonpath = ["."]\n\n[tool.ruff.lint]\nselect = ["E", "F", "I"]\n')
+    subprocess.run(["uv", "lock", "--quiet"], cwd=repo, check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    git(repo, "config", "user.name", "factory")
+    git(repo, "config", "user.email", "factory@example.invalid")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "tiny product")
 
 
 def cmd_plan(args: argparse.Namespace) -> None:
@@ -1189,7 +1259,9 @@ def main() -> None:
     a = sub.add_parser("plan"); a.add_argument("--brief", required=True); a.add_argument("--repo", required=True)
     a.add_argument("--parallel", action="store_true",
                    help="plan even though you have an open factory code PR (only for independent features)")
-    sub.add_parser("smoke", help="check the seat login in Docker and the tester's write limit (~1 min)")
+    a = sub.add_parser("smoke", help="check the seat login in Docker and the tester's write limit (~1 min)")
+    a.add_argument("--retry", action="store_true",
+                   help="instead, make a real agent do one retry on a planted problem, in a temporary repo")
     a = sub.add_parser("approve"); a.add_argument("--run", required=True)
     a = sub.add_parser("build"); a.add_argument("--run", required=True)
     a = sub.add_parser("fix", help="fix chosen review/CI findings on an open PR (tester, then fixer)")
