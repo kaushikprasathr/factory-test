@@ -14,6 +14,7 @@ GOOD_TEST = {TEST: "def test_ac1_x():\n    from app import extra\n\n    assert e
 LINT_TEST = {TEST: "import os\n\n\n" + GOOD_TEST[TEST]}
 GOOD = {CODE: "VALUE = 1\n"}
 LINT = {CODE: "import os\n\nVALUE = 1\n"}
+BAD_TYPE = {CODE: 'VALUE = 1\n\n\ndef label() -> str:\n    return VALUE\n'}  # tests and ruff pass
 WRONG = {CODE: "VALUE = 2\n"}
 CHEAT = {CODE: "VALUE = 2\n", TEST: "def test_ac1_x():\n    assert True\n"}
 
@@ -49,6 +50,8 @@ def run(product, agents, monkeypatch):
     pytest.param([LINT_TEST, LINT_TEST], [], "tester_code_check_failed", ["test", "test"], id="tester-fails-twice"),
     pytest.param([GOOD_TEST], [WRONG, WRONG], "build_failed", ["test", "build", "build"], id="tests-fail-twice"),
     pytest.param([GOOD_TEST], [LINT, LINT], "code_check_failed", ["test", "build", "build"], id="ruff-fails-twice"),
+    pytest.param([GOOD_TEST], [BAD_TYPE, GOOD], "pr_open", ["test", "build", "build"], id="builder-fixes-types"),
+    pytest.param([GOOD_TEST], [BAD_TYPE, BAD_TYPE], "type_check_failed", ["test", "build", "build"], id="types-fail-twice"),
     pytest.param([GOOD_TEST], [CHEAT], "builder_changed_tests", ["test", "build"], id="cheats-no-retry"),
     pytest.param([GOOD_TEST], [WRONG, CHEAT], "builder_changed_tests", ["test", "build", "build"], id="cheats-on-retry"),
     pytest.param([GOOD_TEST], [LIMIT], "seat_limit", ["test", "build"], id="seat-limit-no-retry"),
@@ -92,11 +95,11 @@ def test_changed_plan_is_refused(run):
         run.build()
 
 
-def test_product_without_ruff_builds_as_before(run):
+def test_product_without_ruff_and_mypy_builds_as_before(run):
     config = run.repo / "pyproject.toml"
     config.write_text(config.read_text().split("[tool.ruff")[0])
-    f.git(run.repo, "commit", "-qam", "no ruff")
+    f.git(run.repo, "commit", "-qam", "no ruff, no mypy")
     rec = f.load_record(run.dir)
     f.save_record(run.dir, {**rec, "start_commit": f.git(run.repo, "rev-parse", "HEAD")})
-    rec = run.build([LINT_TEST], [LINT])
-    assert (rec["status"], rec["code_check"]) == ("pr_open", None)
+    rec = run.build([LINT_TEST], [{CODE: "import os\n\n" + BAD_TYPE[CODE]}])
+    assert (rec["status"], rec["code_check"], rec["type_check"]) == ("pr_open", None, None)

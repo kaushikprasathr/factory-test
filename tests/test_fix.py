@@ -10,6 +10,7 @@ GOOD_TEST = {"tests/test_fix.py": "def test_fix_x():\n    assert 1 + 1 == 2\n"}
 LINT_TEST = {"tests/test_fix.py": "import os\n\n\ndef test_fix_x():\n    assert 1 + 1 == 2\n"}
 GOOD = {"app/extra.py": "VALUE = 1\n"}
 LINT = {"app/extra.py": "import os\n\nVALUE = 1\n"}
+BAD_TYPE = {"app/extra.py": "def label() -> str:\n    return 1\n"}
 FINDING = {"id": "F1", "kind": "note", "source": "test", "title": "x", "text": "x", "body": "x", "path": "x", "line": 1}
 
 
@@ -56,6 +57,8 @@ def fix(product, agents, tmp_path, monkeypatch):
     pytest.param([GOOD_TEST], [LINT, GOOD], "pushed", ["fixtest", "fix", "fix"], id="fixer-fixes-ruff"),
     pytest.param([LINT_TEST, LINT_TEST], [], "tester_code_check_failed", ["fixtest", "fixtest"], id="tester-fails-twice"),
     pytest.param([GOOD_TEST], [LINT, LINT], "code_check_failed", ["fixtest", "fix", "fix"], id="fixer-fails-twice"),
+    pytest.param([GOOD_TEST], [BAD_TYPE, GOOD], "pushed", ["fixtest", "fix", "fix"], id="fixer-fixes-types"),
+    pytest.param([GOOD_TEST], [BAD_TYPE, BAD_TYPE], "type_check_failed", ["fixtest", "fix", "fix"], id="types-fail-twice"),
 ])
 def test_fix_round(fix, test, code, status, calls):
     pushed = status == "pushed"
@@ -63,8 +66,9 @@ def test_fix_round(fix, test, code, status, calls):
     assert fix.comments == ([1] if pushed else [])
 
 
-def test_old_problem_does_not_block_the_round(fix):
-    (fix.repo / "app" / "old.py").write_text("import os\n")
+@pytest.mark.parametrize("old", ["import os\n", BAD_TYPE["app/extra.py"]], ids=["ruff", "types"])
+def test_old_problem_does_not_block_the_round(fix, old):
+    (fix.repo / "app" / "old.py").write_text(old)
     f.git(fix.repo, "add", "-A")
     f.git(fix.repo, "commit", "-qm", "old problem")
     assert fix.go([GOOD_TEST], [GOOD]) == ("pushed", ["fixtest", "fix"], True)

@@ -85,7 +85,8 @@ TESTER_COMMANDS = (
 )
 BUILDER_CHECK = (
     "If pyproject.toml has a [tool.ruff...] section, `uv run ruff check .` must pass too: fix what it finds in your "
-    "code, don't silence it. If a finding is in tests/, leave it and report it."
+    "code, don't silence it. If a finding is in tests/, leave it and report it. If it has a [tool.mypy] section, "
+    "`uv run mypy` must pass as well: fix the types, don't use `# type: ignore`, `Any` or `cast` to hide an error."
 )
 
 STAGE_TOOLS["fixtest"] = STAGE_TOOLS["test"]  # fix round, tests: same limits as the tester
@@ -390,7 +391,7 @@ def cmd_smoke_retry() -> None:
             "Builder finished": r["status"] == "finished",
             "The planted problem was sent back": planted and "F401" in (r["retry"] or ""),
             "The retry removed it": code.exists() and "import os" not in code.read_text(),
-            "Tests and ruff pass, tests/ unchanged": tests_and_code_problem(tmp, since) is None
+            "Tests, ruff and mypy pass, tests/ unchanged": tests_and_code_problem(tmp, since) is None
             and not changed_paths(tmp, since, "tests/"),
         }
     finally:
@@ -404,7 +405,7 @@ def cmd_smoke_retry() -> None:
 
 
 def write_tiny_product(repo: Path) -> None:
-    """A minimal product repo with pytest and ruff, for the smoke test and the factory's own tests."""
+    """A minimal product repo with pytest, ruff and mypy, for the smoke test and the factory's own tests."""
     (repo / "app").mkdir(parents=True)
     (repo / "tests").mkdir()
     (repo / "app" / "__init__.py").write_text("")
@@ -412,8 +413,9 @@ def write_tiny_product(repo: Path) -> None:
     (repo / ".gitignore").write_text(".venv/\n__pycache__/\n.pytest_cache/\n.ruff_cache/\n")
     (repo / "pyproject.toml").write_text(
         '[project]\nname = "tiny-product"\nversion = "0"\nrequires-python = ">=3.11"\n\n'
-        '[dependency-groups]\ndev = ["pytest>=8", "ruff>=0.17.8"]\n\n'
-        '[tool.pytest.ini_options]\npythonpath = ["."]\n\n[tool.ruff.lint]\nselect = ["E", "F", "I"]\n')
+        '[dependency-groups]\ndev = ["mypy>=2.5.0", "pytest>=8", "ruff>=0.17.8"]\n\n'
+        '[tool.pytest.ini_options]\npythonpath = ["."]\n\n[tool.ruff.lint]\nselect = ["E", "F", "I"]\n\n'
+        '[tool.mypy]\nfiles = ["app"]\ncheck_untyped_defs = true\nstrict_equality = true\n')
     subprocess.run(["uv", "lock", "--quiet"], cwd=repo, check=True)
     subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
     git(repo, "config", "user.name", "factory")
@@ -608,8 +610,8 @@ def cmd_approve(args: argparse.Namespace) -> None:
 
 # A stopped build with one of these statuses may be built again on the same approved plan.
 REBUILDABLE = {"tester_code_check_failed", "tester_out_of_scope", "no_tests_written", "test_error",
-               "builder_changed_tests", "code_check_failed", "build_failed", "build_error", "over_budget", "seat_limit"}
-ATTEMPT_KEYS = ("status", "branch", "tests", "test_stage", "build_stage", "host_tests", "code_check", "coverage",
+               "builder_changed_tests", "code_check_failed", "type_check_failed", "build_failed", "build_error", "over_budget", "seat_limit"}
+ATTEMPT_KEYS = ("status", "branch", "tests", "test_stage", "build_stage", "host_tests", "code_check", "type_check", "coverage",
                 "changed_files", "builder_changed_tests", "partial_commit", "build_factory_commit")
 
 
@@ -680,6 +682,7 @@ def cmd_build(args: argparse.Namespace) -> None:
     )
     record["host_tests"] = {"exit_code": test.returncode, "tail": test.stdout.strip().splitlines()[-1:]}
     record["code_check"] = code_check(repo)
+    record["type_check"] = type_check(repo)
     record["coverage"] = coverage_percent(repo)
     record["tests"]["cases_after_build"] = collected_cases(repo, record["tests"]["files"])
     record["changed_files"] = git(repo, "status", "--porcelain").splitlines()
@@ -693,6 +696,10 @@ def cmd_build(args: argparse.Namespace) -> None:
     elif test.returncode == 0 and check_failed(record["code_check"]):
         record["status"] = "code_check_failed"
         print(f"Ruff found problems:\n{record['code_check']['output']}")
+        keep_partial_work(repo, record)
+    elif test.returncode == 0 and check_failed(record["type_check"]):
+        record["status"] = "type_check_failed"
+        print(f"Mypy found type errors:\n{record['type_check']['output']}")
         keep_partial_work(repo, record)
     elif test.returncode == 0 and record["changed_files"]:
         git(repo, "add", "-A")
@@ -711,7 +718,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         keep_partial_work(repo, record)
     git(repo, "checkout", "-q", "main")
     save_record(run_dir, record)
-    print(json.dumps({k: record.get(k) for k in ("status", "branch", "pr_url", "host_tests", "code_check", "build_stage")}, indent=2))
+    print(json.dumps({k: record.get(k) for k in ("status", "branch", "pr_url", "host_tests", "code_check", "type_check", "build_stage")}, indent=2))
     print_rebuild_hint(record)
 
 
@@ -770,12 +777,21 @@ def code_check(repo: Path, paths: list[str] | None = None) -> dict | None:
     return {"ok": proc.returncode == 0, "output": (proc.stdout + proc.stderr).strip()[-2000:]}
 
 
+def type_check(repo: Path) -> dict | None:
+    """Run mypy on the files its settings name. None if the product repo doesn't use mypy."""
+    config = repo / "pyproject.toml"
+    if not config.exists() or "[tool.mypy" not in config.read_text():
+        return None
+    proc = subprocess.run(["uv", "run", "--quiet", "mypy"], cwd=repo, capture_output=True, text=True)
+    return {"ok": proc.returncode == 0, "output": (proc.stdout + proc.stderr).strip()[-2000:]}
+
+
 def check_failed(check: dict | None) -> bool:
     return check is not None and not check["ok"]
 
 
-def tests_and_code_problem(repo: Path, tests_since: str, code: bool = True) -> str | None:
-    """What the builder must still fix: failing tests, ruff findings. None if clean, or if it changed tests/ (no retry)."""
+def tests_and_code_problem(repo: Path, tests_since: str, code: bool = True, types: bool = True) -> str | None:
+    """What the builder must still fix: failing tests, ruff and mypy findings. None if clean, or if it changed tests/ (no retry)."""
     if changed_paths(repo, tests_since, "tests/"):
         return None
     problems = []
@@ -784,6 +800,8 @@ def tests_and_code_problem(repo: Path, tests_since: str, code: bool = True) -> s
         problems.append(f"### Failing tests (`uv run pytest -q`)\n{(test.stdout + test.stderr).strip()[-4000:]}")
     if code and check_failed(check := code_check(repo)):
         problems.append(f"### Ruff findings (`uv run ruff check .`)\n{check['output']}")
+    if types and check_failed(check := type_check(repo)):
+        problems.append(f"### Type errors (`uv run mypy`)\n{check['output']}")
     return "\n\n".join(problems) or None
 
 
@@ -930,6 +948,7 @@ def open_pr(repo: Path, record: dict, plan: str) -> None:
         f"| Sent back once by the factory's checks | tester: {retry_text(t_stage)}, builder: {retry_text(b)} |\n"
         f"| Build attempt | {len(record.get('attempts', [])) + 1} |\n"
         f"| Code check (ruff) | {check_text(record.get('code_check'))} |\n"
+        f"| Type check (mypy) | {check_text(record.get('type_check'))} |\n"
         f"| Coverage of app/ | {str(record.get('coverage')) + '%' if record.get('coverage') is not None else 'n/a'} |\n\n"
         f"<details><summary>Approved plan</summary>\n\n{plan}\n</details>\n\n"
         "Needs human review before merge.\n"
@@ -1114,6 +1133,7 @@ def cmd_fix(args: argparse.Namespace) -> None:
 
         # A problem that was already there (and maybe not chosen) must not block the round; a new one must.
         clean_at_start = not check_failed(code_check(repo))
+        types_clean_at_start = not check_failed(type_check(repo))
 
         # 1) Tester: every test change goes through the tester, committed before any code changes.
         msg = (
@@ -1178,7 +1198,8 @@ def cmd_fix(args: argparse.Namespace) -> None:
             + context
         )
         f_stage = run_with_retry("fix", BUILD_MODEL, repo, run_dir, msg, BUILD_BUDGET_USD,
-                                 lambda: tests_and_code_problem(repo, tests_commit, code=clean_at_start))
+                                 lambda: tests_and_code_problem(repo, tests_commit, code=clean_at_start,
+                                                                types=types_clean_at_start))
         reply = f_stage.pop("reply")
         record["fix_stage"] = f_stage
         record["fixer_reply"] = reply[-3000:]
@@ -1190,6 +1211,7 @@ def cmd_fix(args: argparse.Namespace) -> None:
         test = subprocess.run(["uv", "run", "--quiet", "pytest", "-q"], cwd=repo, capture_output=True, text=True)
         record["host_tests"] = {"exit_code": test.returncode, "tail": test.stdout.strip().splitlines()[-1:]}
         record["code_check"] = code_check(repo)
+        record["type_check"] = type_check(repo)
         record["coverage"] = coverage_percent(repo)
         record["changed_files"] = git(repo, "status", "--porcelain").splitlines()
         if record["fixer_changed_tests"]:
@@ -1201,6 +1223,9 @@ def cmd_fix(args: argparse.Namespace) -> None:
         elif clean_at_start and check_failed(record["code_check"]):
             record["status"] = "code_check_failed"
             print(f"Ruff found problems:\n{record['code_check']['output']}")
+        elif types_clean_at_start and check_failed(record["type_check"]):
+            record["status"] = "type_check_failed"
+            print(f"Mypy found type errors:\n{record['type_check']['output']}")
         elif not record["changed_files"] and not test_files:
             record["status"] = "nothing_changed"
         else:
@@ -1219,7 +1244,7 @@ def cmd_fix(args: argparse.Namespace) -> None:
             resolve_threads(repo, record)
             save_record(run_dir, record)
             post_fix_comment(repo, record)
-        print(json.dumps({k: record.get(k) for k in ("status", "round", "chosen", "fixed", "threads_resolved", "host_tests", "code_check", "coverage",
+        print(json.dumps({k: record.get(k) for k in ("status", "round", "chosen", "fixed", "threads_resolved", "host_tests", "code_check", "type_check", "coverage",
                                                      "proposed_tests")}, indent=2))
         if record["status"] != "pushed":
             print(f"Nothing pushed. Local work is on branch {branch}. Record: {run_dir}")
@@ -1241,6 +1266,7 @@ def post_fix_comment(repo: Path, record: dict) -> None:
         f"- Fixer changed tests: {'yes' if record['fixer_changed_tests'] else 'no'}\n"
         f"- Sent back once by the factory's checks: tester {retry_text(t)}, fixer {retry_text(f)}\n"
         f"- Code check (ruff): {check_text(record.get('code_check'))}\n"
+        f"- Type check (mypy): {check_text(record.get('type_check'))}\n"
         f"- Host tests: {' '.join(record['host_tests']['tail'])}; coverage of app/: "
         f"{str(record.get('coverage')) + '%' if record.get('coverage') is not None else 'n/a'}\n"
         f"- Seat usage, 5-hour window: tests {seat_text(t)}; fix {seat_text(f)}\n"
