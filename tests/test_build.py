@@ -101,6 +101,12 @@ def test_retry_message_holds_the_exact_problem(run):
     assert "app/extra.py:1:8: F401" in second
 
 
+def test_every_agent_is_told_the_command_rules(run):
+    run.build([GOOD_TEST], [LINT, GOOD])
+    assert run.agents.calls == ["test", "build", "build"]
+    assert all(f.COMMAND_STYLE in m for m in run.agents.messages)
+
+
 def test_retry_usage_is_added_up(run):
     rec = run.build([GOOD_TEST], [WRONG, GOOD])
     assert rec["build_stage"]["cost_usd"] == 0.2
