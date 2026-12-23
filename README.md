@@ -13,8 +13,9 @@ Lean AI software factory (test). It turns a reviewed brief into a reviewed PR on
    - The plan comes back as the planner's reply, and the factory saves it to `runs/<id>/PLAN.md`.
 3. **Approve:** `uv run factory_run.py approve --run <id>`. The approver is your GitHub login.
 4. **Build:** `uv run factory_run.py build --run <id>`. Two agents run in Docker (Sonnet 5.6), in a fixed order:
-   - **Tester** writes the tests for every `AC-n` from the brief, before any code exists. It may write only under `tests/`, and may run only `uv run pytest` and Claude Code's built-in read-only commands (such as `cat` and `ls`). The host re-checks that, runs the new tests (those needing the new code should fail), and commits them first.
+   - **Tester** writes the tests for every `AC-n` from the brief, before any code exists. It may write only under `tests/`, and may run only `uv run pytest`, `uv run ruff check` and Claude Code's built-in read-only commands (such as `cat` and `ls`). The host re-checks that, runs the new tests (those needing the new code should fail), and commits them first.
    - **Builder** writes the code until all tests pass. It may not edit `tests/`, and may run only `uv run …` commands and the same read-only ones. The host re-checks.
+   - **Code check:** if the product repo has ruff settings (`[tool.ruff…]` in `pyproject.toml`), the host runs ruff on the new tests before the builder starts, and on the whole repo after it. A problem stops the run and no PR opens. Fix rounds do the same for new problems.
    - The host runs the full suite and coverage, commits the code, pushes `factory/<id>` and opens a PR (two commits: tests, then code).
 5. **Review and merge:** CI and Claude review (`claude_review.yml` in the product repo) run on the PR. A human merges.
 6. **Fix (when review or CI finds problems):**

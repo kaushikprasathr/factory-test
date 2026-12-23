@@ -63,10 +63,11 @@ BEHAVIOUR_ONLY = (
 STAGE_TOOLS = {
     # Planner: read only. The repo is also mounted read-only; the plan comes back as its reply.
     "plan": {"tools": "Read,Grep,Glob", "allow": ["Read", "Grep", "Glob"], "deny": [], "repo_ro": True},
-    # Tester: may write only under tests/, and may run only pytest (plus Claude Code's built-in
+    # Tester: may write only under tests/, and may run only pytest and ruff (plus Claude Code's built-in
     # read-only commands such as cat and ls, which dontAsk mode always allows).
     "test": {"tools": "Read,Grep,Glob,Edit,Write,Bash",
-             "allow": ["Read", "Grep", "Glob", "Edit(tests/**)", "Write(tests/**)", "Bash(uv run pytest *)"],
+             "allow": ["Read", "Grep", "Glob", "Edit(tests/**)", "Write(tests/**)", "Bash(uv run pytest *)",
+                       "Bash(uv run ruff check *)"],
              "deny": [], "repo_ro": False},
     # Builder: may write anything except tests/, and may run only `uv run ...` (plus the same
     # built-in read-only commands).
@@ -75,6 +76,16 @@ STAGE_TOOLS = {
               "deny": ["Edit(tests/**)", "Write(tests/**)"], "repo_ro": False},
 }
 
+
+TESTER_COMMANDS = (
+    "Run tests with `uv run pytest -q <file>`. If pyproject.toml has a [tool.ruff...] section, also run "
+    "`uv run ruff check <file>` on every test file you changed and fix what it finds: the builder can't change "
+    "your files, so a finding left there stops the run. These are the only commands allowed."
+)
+BUILDER_CHECK = (
+    "If pyproject.toml has a [tool.ruff...] section, `uv run ruff check .` must pass too: fix what it finds in your "
+    "code, don't silence it. If a finding is in tests/, leave it and report it."
+)
 
 STAGE_TOOLS["fixtest"] = STAGE_TOOLS["test"]  # fix round, tests: same limits as the tester
 STAGE_TOOLS["fix"] = STAGE_TOOLS["build"]       # fix round, code: same limits as the builder
@@ -528,6 +539,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         "Do NOT edit, add or delete anything under tests/. If you believe a test is wrong, leave it "
         "unchanged and explain which test and why in your final message. "
         "Run the tests with `uv run pytest -q` (only `uv run ...` commands are allowed). "
+        f"{BUILDER_CHECK} "
         "Follow AGENTS.md. Do not commit, push, or create files outside the repository.\n\n"
         f"## Brief\n{record['brief_text']}\n\n## Approved plan\n{plan}"
     )
@@ -540,6 +552,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         ["uv", "run", "--quiet", "pytest", "-q"], cwd=repo, capture_output=True, text=True
     )
     record["host_tests"] = {"exit_code": test.returncode, "tail": test.stdout.strip().splitlines()[-1:]}
+    record["code_check"] = code_check(repo)
     record["coverage"] = coverage_percent(repo)
     record["tests"]["cases_after_build"] = collected_cases(repo, record["tests"]["files"])
     record["changed_files"] = git(repo, "status", "--porcelain").splitlines()
@@ -549,6 +562,10 @@ def cmd_build(args: argparse.Namespace) -> None:
     elif record["build_stage"]["stopped"]:
         b = record["build_stage"]
         record["status"] = "seat_limit" if b["seat_limit_hit"] else "over_budget" if b["over_budget"] else "build_error"
+        keep_partial_work(repo, record)
+    elif test.returncode == 0 and check_failed(record["code_check"]):
+        record["status"] = "code_check_failed"
+        print(f"Ruff found problems:\n{record['code_check']['output']}")
         keep_partial_work(repo, record)
     elif test.returncode == 0 and record["changed_files"]:
         git(repo, "add", "-A")
@@ -567,7 +584,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         keep_partial_work(repo, record)
     git(repo, "checkout", "-q", "main")
     save_record(run_dir, record)
-    print(json.dumps({k: record.get(k) for k in ("status", "branch", "pr_url", "host_tests", "build_stage")}, indent=2))
+    print(json.dumps({k: record.get(k) for k in ("status", "branch", "pr_url", "host_tests", "code_check", "build_stage")}, indent=2))
 
 
 def changed_paths(repo: Path, since: str, prefix: str, inside: bool = True) -> list[str]:
@@ -607,6 +624,24 @@ def coverage_percent(repo: Path) -> float | None:
     return float(m.group(1)) if m else None
 
 
+def code_check(repo: Path, paths: list[str] | None = None) -> dict | None:
+    """Run ruff on some paths (default: the whole repo). None if the product repo doesn't use ruff."""
+    config = repo / "pyproject.toml"
+    if not config.exists() or "[tool.ruff" not in config.read_text():
+        return None
+    proc = subprocess.run(["uv", "run", "--quiet", "ruff", "check", "--output-format", "concise", *(paths or ["."])],
+                          cwd=repo, capture_output=True, text=True)
+    return {"ok": proc.returncode == 0, "output": (proc.stdout + proc.stderr).strip()[-2000:]}
+
+
+def check_failed(check: dict | None) -> bool:
+    return check is not None and not check["ok"]
+
+
+def check_text(check: dict | None) -> str:
+    return "not used in this repo" if check is None else "passed" if check["ok"] else "failed"
+
+
 def run_tester(repo: Path, run_dir: Path, record: dict, plan: str) -> bool:
     """Tester stage. Returns True when the tests are committed and the builder may start."""
     msg = (
@@ -626,7 +661,7 @@ def run_tester(repo: Path, run_dir: Path, record: dict, plan: str) -> bool:
         "- Follow AGENTS.md and tests/helpers.py. Import the new rule's module only if the plan names it.\n"
         "- Run your tests: tests that need the new code are expected to FAIL now; that is correct. "
         "Fix only errors in the tests themselves. Do not write the feature code.\n"
-        "Run tests with `uv run pytest -q <file>` (the only command allowed). "
+        f"{TESTER_COMMANDS} "
         "Do not commit or push. Finish with the list of test names and the AC each covers.\n\n"
         f"## Brief\n{record['brief_text']}\n\n## Approved plan (for names and file paths)\n{plan}"
     )
@@ -645,6 +680,11 @@ def run_tester(repo: Path, run_dir: Path, record: dict, plan: str) -> bool:
         return False
     if not files:
         record["status"] = "no_tests_written"
+        return False
+    record["tests"]["code_check"] = code_check(repo, files)
+    if check_failed(record["tests"]["code_check"]):
+        record["status"] = "tester_code_check_failed"
+        print(f"Ruff found problems in the new tests:\n{record['tests']['code_check']['output']}")
         return False
 
     # Test-first check: run the new tests before any code exists.
@@ -725,6 +765,7 @@ def open_pr(repo: Path, record: dict, plan: str) -> None:
         f"| AC without a test | {', '.join(t.get('criteria_without_test', [])) or 'none'} |\n"
         f"| Builder changed tests | {'yes' if record.get('builder_changed_tests') else 'no'} |\n"
         f"| Host tests | {' '.join(record['host_tests']['tail'])} |\n"
+        f"| Code check (ruff) | {check_text(record.get('code_check'))} |\n"
         f"| Coverage of app/ | {str(record.get('coverage')) + '%' if record.get('coverage') is not None else 'n/a'} |\n\n"
         f"<details><summary>Approved plan</summary>\n\n{plan}\n</details>\n\n"
         "Needs human review before merge.\n"
@@ -907,6 +948,9 @@ def cmd_fix(args: argparse.Namespace) -> None:
         context = (f"## Findings to fix\n{findings_text(chosen)}\n\n"
                    + (f"## Brief\n{brief}\n" if brief else "## Brief\n(none found for this PR)\n"))
 
+        # A problem that was already there (and maybe not chosen) must not block the round; a new one must.
+        clean_at_start = not check_failed(code_check(repo))
+
         # 1) Tester: every test change goes through the tester, committed before any code changes.
         msg = (
             f"You are the TESTER in a fix round for pull request #{pr['number']}. A founder chose the findings below. "
@@ -918,7 +962,7 @@ def cmd_fix(args: argparse.Namespace) -> None:
             "(for example a missing document), say so.\n"
             "Rules: change files ONLY under tests/. Do not fix the code. Each test checks one exact result; never "
             f"accept several outcomes. {BEHAVIOUR_ONLY} Follow AGENTS.md and tests/helpers.py. "
-            "Run tests with `uv run pytest -q <file>` (the only command allowed). Do not commit. "
+            f"{TESTER_COMMANDS} Do not commit. "
             "Finish with a list: finding → test name → fails or passes now.\n\n" + context
         )
         t_stage = run_stage("fixtest", TEST_MODEL, repo, run_dir, msg, TEST_BUDGET_USD)
@@ -933,6 +977,13 @@ def cmd_fix(args: argparse.Namespace) -> None:
             keep_partial_work(repo, record)
             save_record(run_dir, record)
             sys.exit(f"Fix round stopped: {record['status']}. Nothing pushed. Record: {run_dir}")
+        record["tests"]["code_check"] = code_check(repo, test_files) if test_files else None
+        if clean_at_start and check_failed(record["tests"]["code_check"]):
+            record["status"] = "tester_code_check_failed"
+            keep_partial_work(repo, record)
+            save_record(run_dir, record)
+            sys.exit(f"Ruff found problems in the changed tests:\n{record['tests']['code_check']['output']}\n"
+                     f"Nothing pushed. Record: {run_dir}")
         trailers = (f"Factory-Run: {run_id}\nFix-Round: {record['round']}\nApproved-By: {who['login']}")
         if test_files:
             before = run_pytest_junit(repo, run_dir / "tests-before-fix.xml", test_files)
@@ -955,6 +1006,7 @@ def cmd_fix(args: argparse.Namespace) -> None:
             + "Do NOT edit, add or delete anything under tests/. If a test is missing or wrong, do not write it: "
             "describe it under a final heading `## Proposed tests` (one line each), and the tester will handle it "
             "in the next round. Run tests with `uv run pytest -q` (only `uv run ...` commands are allowed). "
+            f"{BUILDER_CHECK} "
             "Follow AGENTS.md. Do not commit or push. Before any proposed tests, write one line per finding, "
             "exactly `F1: fixed` or `F1: not fixed, <why>`. Count a finding as fixed if the tester's change "
             "already covers it.\n\n"
@@ -971,6 +1023,7 @@ def cmd_fix(args: argparse.Namespace) -> None:
         record["fixer_changed_tests"] = changed_paths(repo, tests_commit, "tests/")
         test = subprocess.run(["uv", "run", "--quiet", "pytest", "-q"], cwd=repo, capture_output=True, text=True)
         record["host_tests"] = {"exit_code": test.returncode, "tail": test.stdout.strip().splitlines()[-1:]}
+        record["code_check"] = code_check(repo)
         record["coverage"] = coverage_percent(repo)
         record["changed_files"] = git(repo, "status", "--porcelain").splitlines()
         if record["fixer_changed_tests"]:
@@ -979,6 +1032,9 @@ def cmd_fix(args: argparse.Namespace) -> None:
             record["status"] = "seat_limit" if f_stage["seat_limit_hit"] else "fix_error"
         elif test.returncode != 0:
             record["status"] = "fix_failed_tests"
+        elif clean_at_start and check_failed(record["code_check"]):
+            record["status"] = "code_check_failed"
+            print(f"Ruff found problems:\n{record['code_check']['output']}")
         elif not record["changed_files"] and not test_files:
             record["status"] = "nothing_changed"
         else:
@@ -997,7 +1053,7 @@ def cmd_fix(args: argparse.Namespace) -> None:
             resolve_threads(repo, record)
             save_record(run_dir, record)
             post_fix_comment(repo, record)
-        print(json.dumps({k: record.get(k) for k in ("status", "round", "chosen", "fixed", "threads_resolved", "host_tests", "coverage",
+        print(json.dumps({k: record.get(k) for k in ("status", "round", "chosen", "fixed", "threads_resolved", "host_tests", "code_check", "coverage",
                                                      "proposed_tests")}, indent=2))
         if record["status"] != "pushed":
             print(f"Nothing pushed. Local work is on branch {branch}. Record: {run_dir}")
@@ -1017,6 +1073,7 @@ def post_fix_comment(repo: Path, record: dict) -> None:
         f"- Tests changed by the tester: {', '.join(record['tests']['files']) or 'none'}"
         f" ({len(record['tests'].get('failing_before_fix', []))} failed before the fix)\n"
         f"- Fixer changed tests: {'yes' if record['fixer_changed_tests'] else 'no'}\n"
+        f"- Code check (ruff): {check_text(record.get('code_check'))}\n"
         f"- Host tests: {' '.join(record['host_tests']['tail'])}; coverage of app/: "
         f"{str(record.get('coverage')) + '%' if record.get('coverage') is not None else 'n/a'}\n"
         f"- Seat usage, 5-hour window: tests {seat_text(t)}; fix {seat_text(f)}\n"
