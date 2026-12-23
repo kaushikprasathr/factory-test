@@ -64,6 +64,36 @@ def test_build(run, capsys, test, code, status, calls):
     assert ("build --run r1" in capsys.readouterr().out) == (status != "pr_open")
 
 
+# A stand-in for the product's security check: "eval" is a finding, "OFFLINE" means the check can't run.
+SECURITY = """import sys
+from pathlib import Path
+
+code = "".join(p.read_text() for p in Path("app").glob("*.py"))
+print("security check ran")
+sys.exit(2 if "OFFLINE" in code else 1 if "eval(" in code else 0)
+"""
+UNSAFE = {CODE: 'VALUE: int = eval("1")\n'}
+OFFLINE = {CODE: 'VALUE = 1\nNOTE = "OFFLINE"\n'}
+
+
+@pytest.mark.parametrize("code, status, calls, result", [
+    ([GOOD], "pr_open", ["test", "build"], "passed"),
+    ([UNSAFE, GOOD], "pr_open", ["test", "build", "build"], "passed"),
+    ([UNSAFE, UNSAFE], "security_check_failed", ["test", "build", "build"], "failed"),
+    ([OFFLINE], "security_check_failed", ["test", "build"], "could not run"),
+], ids=["clean", "fixed-on-retry", "fails-twice", "cannot-run-no-retry"])
+def test_security_check(run, code, status, calls, result):
+    (run.repo / "scripts").mkdir()
+    (run.repo / "scripts" / "security_check.py").write_text(SECURITY)
+    f.git(run.repo, "add", "-A")
+    f.git(run.repo, "commit", "-qm", "security check")
+    f.save_record(run.dir, {**f.load_record(run.dir), "start_commit": f.git(run.repo, "rev-parse", "HEAD")})
+    rec = run.build([GOOD_TEST], code)
+    assert (rec["status"], run.agents.calls) == (status, calls)
+    assert f.check_text(rec["security_check"]) == result
+    assert run.prs == (["factory/r1"] if status == "pr_open" else [])
+
+
 def test_retry_message_holds_the_exact_problem(run):
     run.build([GOOD_TEST], [LINT, GOOD])
     first, second = run.agents.messages[-2:]
