@@ -25,6 +25,9 @@ def shared_venv(tmp_path_factory):
 def product(product_template, shared_venv, tmp_path, monkeypatch):
     """A fresh copy of the tiny product. All copies share one Python environment, to stay fast."""
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(shared_venv))
+    # Fake agents rewrite a file within the same second. If its size is the same too, Python would reuse the
+    # cached bytecode of the old version.
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     monkeypatch.setattr(f, "RUNS", tmp_path / "runs")
     monkeypatch.setattr(f, "factory_commit", lambda: "test-factory")
     monkeypatch.setattr(f, "ensure_current", lambda repo, what: f.git(repo, "rev-parse", "HEAD"))
