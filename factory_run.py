@@ -51,6 +51,13 @@ STAGE_TIMEOUT_S = 30 * 60
 REPO_IN_CONTAINER = "/workspace/repo"
 PLAN_PROMPT = (HERE / "prompts" / "plan.md").read_text()
 
+# Given to the tester in both the build and the fix round.
+BEHAVIOUR_ONLY = (
+    "Test only what the app does. Never test how files are written: no tests that read source code or check "
+    "formatting, blank lines, comments, or that a file is unchanged. If a finding or requirement is only about "
+    "that (for example a stray edit or a missing document), write no test for it and say so."
+)
+
 # What each agent may do. Claude Code enforces these (dontAsk mode denies anything not allowed);
 # the host re-checks the result afterwards, as before.
 STAGE_TOOLS = {
@@ -613,6 +620,7 @@ def run_tester(repo: Path, run_dir: Path, record: dict, plan: str) -> bool:
         "- Every acceptance criterion AC-n gets at least one test named test_acN_<what>.\n"
         "- Each test must check the exact expected result (status, body, rule ID). Never accept "
         "several outcomes, e.g. `status in (200, 403)`.\n"
+        f"- {BEHAVIOUR_ONLY}\n"
         "- Hypothesis is available for property-based tests; use it where many inputs of one shape "
         "must behave the same.\n"
         "- Follow AGENTS.md and tests/helpers.py. Import the new rule's module only if the plan names it.\n"
@@ -909,7 +917,7 @@ def cmd_fix(args: argparse.Namespace) -> None:
             "the code is fixed, when such a test is possible. Name it test_fix_<what>. If no test can show it "
             "(for example a missing document), say so.\n"
             "Rules: change files ONLY under tests/. Do not fix the code. Each test checks one exact result; never "
-            "accept several outcomes. Follow AGENTS.md and tests/helpers.py. "
+            f"accept several outcomes. {BEHAVIOUR_ONLY} Follow AGENTS.md and tests/helpers.py. "
             "Run tests with `uv run pytest -q <file>` (the only command allowed). Do not commit. "
             "Finish with a list: finding → test name → fails or passes now.\n\n" + context
         )
