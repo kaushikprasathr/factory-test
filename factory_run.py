@@ -10,6 +10,7 @@ Usage (run from the factory repo root):
   uv run factory_run.py plan    --repo ../provenant-test --brief briefs/003-x.md
   uv run factory_run.py approve --run <run-id>   # approver = GitHub login in gh-factory
   uv run factory_run.py build   --run <run-id>   # tester, then builder; pushes factory/<run-id>, opens a PR
+  uv run factory_run.py fix     --repo ../provenant-test --pr <N>   # review/CI findings -> tester -> fixer -> same PR
 
 Login: CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`, your own seat) in ./.env or the environment.
 ANTHROPIC_API_KEY is never passed to the container, so usage always lands on the seat.
@@ -44,7 +45,8 @@ _ALL = os.environ.get("FACTORY_BUDGET_USD")
 PLAN_BUDGET_USD = float(os.environ.get("FACTORY_PLAN_BUDGET_USD", _ALL or "2.00"))
 BUILD_BUDGET_USD = float(os.environ.get("FACTORY_BUILD_BUDGET_USD", _ALL or "1.00"))
 TEST_BUDGET_USD = float(os.environ.get("FACTORY_TEST_BUDGET_USD", _ALL or "1.00"))
-MAX_TURNS = {"plan": 60, "test": 60, "build": 80}
+MAX_TURNS = {"plan": 60, "test": 60, "build": 80, "fixtest": 60, "fix": 80}
+MAX_FIX_ROUNDS = 2  # after this, a human takes over
 STAGE_TIMEOUT_S = 30 * 60
 REPO_IN_CONTAINER = "/workspace/repo"
 PLAN_PROMPT = (HERE / "prompts" / "plan.md").read_text()
@@ -63,6 +65,10 @@ STAGE_TOOLS = {
               "allow": ["Read", "Grep", "Glob", "Edit", "Write", "Bash(uv run *)"],
               "deny": ["Edit(tests/**)", "Write(tests/**)"], "repo_ro": False},
 }
+
+
+STAGE_TOOLS["fixtest"] = STAGE_TOOLS["test"]  # fix round, tests: same limits as the tester
+STAGE_TOOLS["fix"] = STAGE_TOOLS["build"]       # fix round, code: same limits as the builder
 
 
 def now() -> str:
@@ -726,6 +732,263 @@ def open_pr(repo: Path, record: dict, plan: str) -> None:
     record["status"] = "pr_open"
 
 
+# ----------------------------------------------------------------------------- fix
+# A fix round on an open PR: the founder picks findings (Claude review comments, failed CI checks,
+# "/fix" notes), the TESTER changes or adds tests for them (committed first), the FIXER changes the
+# code (never tests/; it may only PROPOSE tests), the host runs the tests and pushes to the same branch.
+
+REVIEW_BOT = "github-actions"
+TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
+
+
+def gh_json(repo: Path, *args: str):
+    out = subprocess.run(["gh", *args], cwd=repo, env=gh_env(), capture_output=True, text=True)
+    if out.returncode != 0:
+        sys.exit(f"gh {' '.join(args[:3])} failed: {out.stderr.strip()[-300:]}")
+    return json.loads(out.stdout or "null")
+
+
+def collect_findings(repo: Path, pr: dict) -> list[dict]:
+    """Open review threads from Claude review, failed CI checks, and trusted "/fix" notes since the last push."""
+    owner, name = pr["nameWithOwner"].split("/")
+    q = ("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){"
+         "reviewThreads(first:100){nodes{isResolved isOutdated path line "
+         "comments(first:1){nodes{author{login} body url}}}}}}}")
+    data = gh_json(repo, "api", "graphql", "-f", f"query={q}", "-F", f"o={owner}", "-F", f"r={name}",
+                   "-F", f"n={pr['number']}")
+    findings = []
+    for t in data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]:
+        c = (t["comments"]["nodes"] or [{}])[0]
+        if t["isResolved"] or t["isOutdated"] or (c.get("author") or {}).get("login") != REVIEW_BOT:
+            continue
+        findings.append({"source": "review", "path": t["path"], "line": t["line"],
+                         "text": c["body"].strip(), "url": c.get("url")})
+    checks = subprocess.run(["gh", "pr", "checks", str(pr["number"]), "--json", "name,state,link"],
+                            cwd=repo, env=gh_env(), capture_output=True, text=True)
+    for ch in json.loads(checks.stdout or "[]"):
+        if ch["state"] != "FAILURE" or ch["name"] == "claude_review":
+            continue
+        m = re.search(r"/job/(\d+)", ch.get("link") or "")
+        log = subprocess.run(["gh", "run", "view", "--job", m.group(1), "--log-failed"], cwd=repo,
+                             env=gh_env(), capture_output=True, text=True).stdout if m else ""
+        tail = "\n".join(log.strip().splitlines()[-60:])
+        findings.append({"source": "ci", "path": None, "line": None,
+                         "text": f"CI check `{ch['name']}` failed. Last lines of its log:\n{tail}",
+                         "url": ch.get("link")})
+    head_date = pr["commits"][-1]["committedDate"] if pr.get("commits") else ""
+    for c in pr.get("comments") or []:
+        body = (c.get("body") or "").strip()
+        if (body.startswith("/fix") and c.get("authorAssociation") in TRUSTED
+                and c.get("createdAt", "") > head_date):
+            findings.append({"source": "founder", "path": None, "line": None,
+                             "text": body[4:].strip(), "url": c.get("url")})
+    for i, f in enumerate(findings, 1):
+        f["id"] = f"F{i}"
+    return findings
+
+
+def pick_findings(findings: list[dict]) -> list[dict]:
+    """The human gate: the founder chooses which findings this round fixes."""
+    for f in findings:
+        where = f" ({f['path']}:{f['line']})" if f["path"] else ""
+        first = f["text"].splitlines()[0][:140]
+        print(f"  {f['id']} [{f['source']}]{where} {first}")
+    answer = input("\nWhich findings should this round fix? (e.g. 1,3 or 'all'; empty = cancel): ").strip().lower()
+    if not answer:
+        sys.exit("Cancelled: nothing fixed.")
+    if answer == "all":
+        return findings
+    wanted = {f"F{x.strip().lstrip('fF')}" for x in answer.split(",") if x.strip()}
+    chosen = [f for f in findings if f["id"] in wanted]
+    if not chosen:
+        sys.exit("No matching findings chosen.")
+    return chosen
+
+
+def fix_rounds_done(repo: Path) -> int:
+    log = git(repo, "log", "origin/main..HEAD", "--format=%B")
+    return len(set(re.findall(r"^Fix-Round: (\d+)$", log, re.M)))
+
+
+def brief_for_branch(repo: Path, branch: str, files: list[str]) -> str:
+    """The brief behind this PR: from the factory run that built it, else a brief file the PR touches."""
+    for rec in RUNS.glob("*/run.json"):
+        r = json.loads(rec.read_text())
+        if r.get("branch") == branch and r.get("brief_text"):
+            return r["brief_text"]
+    for f in files:
+        if f.startswith("briefs/") and f.endswith(".md") and (repo / f).is_file():
+            return (repo / f).read_text()
+    return ""
+
+
+def findings_text(findings: list[dict]) -> str:
+    out = []
+    for f in findings:
+        where = f" in {f['path']} line {f['line']}" if f["path"] else ""
+        out.append(f"### {f['id']} ({f['source']}{where})\n{f['text']}")
+    return "\n\n".join(out)
+
+
+def cmd_fix(args: argparse.Namespace) -> None:
+    fc = factory_commit()
+    repo = Path(args.repo).resolve()
+    ensure_current(repo, "The product repo")
+    pr = gh_json(repo, "pr", "view", str(args.pr), "--json",
+                 "number,state,headRefName,headRefOid,isCrossRepository,title,url,files,comments,commits")
+    pr["nameWithOwner"] = gh_json(repo, "repo", "view", "--json", "nameWithOwner")["nameWithOwner"]
+    if pr["state"] != "OPEN":
+        sys.exit(f"PR #{args.pr} is {pr['state']}, not open.")
+    if pr["isCrossRepository"]:
+        sys.exit("Fork PRs are not fixed by the factory.")
+    branch = pr["headRefName"]
+    git(repo, "fetch", "-q", "origin", branch)
+    git(repo, "checkout", "-q", "-B", branch, f"origin/{branch}")
+    try:
+        rounds = fix_rounds_done(repo)
+        if rounds >= MAX_FIX_ROUNDS:
+            sys.exit(f"This PR already had {rounds} fix rounds. The factory stops here: a human takes over.")
+        findings = collect_findings(repo, pr)
+        if not findings:
+            sys.exit("No open findings: no unresolved Claude review comments, failed checks or new /fix notes.")
+        print(f"PR #{pr['number']} {pr['title']} (branch {branch}, fix round {rounds + 1} of {MAX_FIX_ROUNDS})\n"
+              f"Open findings:")
+        chosen = pick_findings(findings)
+        who = github_identity()
+
+        run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
+        run_dir = RUNS / run_id
+        run_dir.mkdir(parents=True)
+        record = {
+            "run_id": run_id, "kind": "fix", "pr": pr["number"], "pr_url": pr["url"], "branch": branch,
+            "brief": f"pr-{pr['number']}-fix-round",  # used in commit messages
+            "round": rounds + 1, "factory_commit": fc, "repo": str(repo), "start_commit": pr["headRefOid"],
+            "agent": "claude-code 2.1.353 (headless, Team seat)",
+            "models": {"fixtest": TEST_MODEL, "fix": BUILD_MODEL},
+            "findings": findings, "chosen": [f["id"] for f in chosen],
+            "approval": {"by": who["login"], "github_id": who["id"], "source": "gh api user", "at": now()},
+            "created_at": now(), "status": "fixing",
+        }
+        save_record(run_dir, record)
+        brief = brief_for_branch(repo, branch, [f["path"] for f in pr["files"]])
+        context = (f"## Findings to fix\n{findings_text(chosen)}\n\n"
+                   + (f"## Brief\n{brief}\n" if brief else "## Brief\n(none found for this PR)\n"))
+
+        # 1) Tester: every test change goes through the tester, committed before any code changes.
+        msg = (
+            f"You are the TESTER in a fix round for pull request #{pr['number']}. A founder chose the findings below. "
+            "For each finding:\n"
+            "- If it is about a test (weak, wrong or missing), change or add that test so it checks the exact "
+            "expected behaviour from the brief.\n"
+            "- If it is about the code, add a regression test that FAILS with the current code and will pass once "
+            "the code is fixed, when such a test is possible. Name it test_fix_<what>. If no test can show it "
+            "(for example a missing document), say so.\n"
+            "Rules: change files ONLY under tests/. Do not fix the code. Each test checks one exact result; never "
+            "accept several outcomes. Follow AGENTS.md and tests/helpers.py. "
+            "Run tests with `uv run pytest -q <file>` (the only command allowed). Do not commit. "
+            "Finish with a list: finding → test name → fails or passes now.\n\n" + context
+        )
+        t_stage = run_stage("fixtest", TEST_MODEL, repo, run_dir, msg, TEST_BUDGET_USD)
+        t_stage["reply"] = t_stage["reply"][-3000:]
+        record["test_stage"] = t_stage
+        outside = changed_paths(repo, "HEAD", "tests/", inside=False)
+        test_files = [p for p in changed_paths(repo, "HEAD", "tests/") if p.endswith(".py")]
+        record["tests"] = {"files": test_files, "changed_outside_tests": outside}
+        if t_stage["stopped"] or outside:
+            record["status"] = "tester_out_of_scope" if outside else (
+                "seat_limit" if t_stage["seat_limit_hit"] else "test_error")
+            keep_partial_work(repo, record)
+            save_record(run_dir, record)
+            sys.exit(f"Fix round stopped: {record['status']}. Nothing pushed. Record: {run_dir}")
+        trailers = (f"Factory-Run: {run_id}\nFix-Round: {record['round']}\nApproved-By: {who['login']}")
+        if test_files:
+            before = run_pytest_junit(repo, run_dir / "tests-before-fix.xml", test_files)
+            record["tests"]["failing_before_fix"] = sorted(n for n, o in before["outcomes"].items() if o == "failed")
+            git(repo, "add", "--", *test_files)
+            git(repo, "commit", "-q", "-m",
+                f"factory fix tests: PR #{pr['number']} round {record['round']}\n\n"
+                f"Findings: {', '.join(record['chosen'])}\n\n{trailers}")
+            record["tests"]["commit"] = git(repo, "rev-parse", "HEAD")
+            print(f"Tester: changed {', '.join(test_files)}; "
+                  f"{len(record['tests']['failing_before_fix'])} test(s) fail before the fix.")
+        tests_commit = git(repo, "rev-parse", "HEAD")
+
+        # 2) Fixer: changes the code, never tests/. It may only propose tests.
+        msg = (
+            f"You are the FIXER in a fix round for pull request #{pr['number']}. Fix exactly the findings below in "
+            "this repository, and nothing else. "
+            + (f"A separate tester has already changed or added tests for them: {', '.join(test_files)}. "
+               "Make every test pass. " if test_files else "")
+            + "Do NOT edit, add or delete anything under tests/. If a test is missing or wrong, do not write it: "
+            "describe it under a final heading `## Proposed tests` (one line each), and the tester will handle it "
+            "in the next round. Run tests with `uv run pytest -q` (only `uv run ...` commands are allowed). "
+            "Follow AGENTS.md. Do not commit or push. End with one line per finding: fixed, or not fixed and why.\n\n"
+            + context
+        )
+        f_stage = run_stage("fix", BUILD_MODEL, repo, run_dir, msg, BUILD_BUDGET_USD)
+        reply = f_stage.pop("reply")
+        record["fix_stage"] = f_stage
+        record["fixer_reply"] = reply[-3000:]
+        m = re.search(r"^##\s*Proposed tests\s*$(.*)", reply, re.M | re.S)
+        record["proposed_tests"] = m.group(1).strip()[:2000] if m else ""
+
+        record["fixer_changed_tests"] = changed_paths(repo, tests_commit, "tests/")
+        test = subprocess.run(["uv", "run", "--quiet", "pytest", "-q"], cwd=repo, capture_output=True, text=True)
+        record["host_tests"] = {"exit_code": test.returncode, "tail": test.stdout.strip().splitlines()[-1:]}
+        record["coverage"] = coverage_percent(repo)
+        record["changed_files"] = git(repo, "status", "--porcelain").splitlines()
+        if record["fixer_changed_tests"]:
+            record["status"] = "fixer_changed_tests"
+        elif f_stage["stopped"]:
+            record["status"] = "seat_limit" if f_stage["seat_limit_hit"] else "fix_error"
+        elif test.returncode != 0:
+            record["status"] = "fix_failed_tests"
+        elif not record["changed_files"] and not test_files:
+            record["status"] = "nothing_changed"
+        else:
+            if record["changed_files"]:
+                git(repo, "add", "-A")
+                git(repo, "commit", "-q", "-m",
+                    f"factory fix: PR #{pr['number']} round {record['round']}\n\n"
+                    f"Findings: {', '.join(record['chosen'])}\n\n{trailers}")
+            git(repo, "push", "-q", "origin", f"HEAD:{branch}")
+            record["result_commit"] = git(repo, "rev-parse", "HEAD")
+            record["status"] = "pushed"
+        if record["status"] != "pushed":
+            keep_partial_work(repo, record)
+        save_record(run_dir, record)
+        if record["status"] == "pushed":
+            post_fix_comment(repo, record)
+        print(json.dumps({k: record.get(k) for k in ("status", "round", "chosen", "host_tests", "coverage",
+                                                     "proposed_tests")}, indent=2))
+        if record["status"] != "pushed":
+            print(f"Nothing pushed. Local work is on branch {branch}. Record: {run_dir}")
+    finally:
+        git(repo, "checkout", "-q", "main")
+
+
+def post_fix_comment(repo: Path, record: dict) -> None:
+    """Host-side: say what this round did, then ask Claude review to look again."""
+    t, f = record.get("test_stage", {}), record.get("fix_stage", {})
+    body = (
+        f"**Factory fix, round {record['round']} of {MAX_FIX_ROUNDS}** (run `{record['run_id']}`, "
+        f"chosen by @{record['approval']['by']})\n\n"
+        f"- Findings fixed: {', '.join(record['chosen'])}\n"
+        f"- Tests changed by the tester: {', '.join(record['tests']['files']) or 'none'}"
+        f" ({len(record['tests'].get('failing_before_fix', []))} failed before the fix)\n"
+        f"- Fixer changed tests: {'yes' if record['fixer_changed_tests'] else 'no'}\n"
+        f"- Host tests: {' '.join(record['host_tests']['tail'])}; coverage of app/: "
+        f"{str(record.get('coverage')) + '%' if record.get('coverage') is not None else 'n/a'}\n"
+        f"- Seat usage, 5-hour window: tests {seat_text(t)}; fix {seat_text(f)}\n"
+        + (f"\n**Tests the fixer proposes** (for the tester in the next round; add a `/fix` note to choose them):\n"
+           f"{record['proposed_tests']}\n" if record.get("proposed_tests") else "")
+    )
+    for text in (body, "/claude-review"):
+        subprocess.run(["gh", "pr", "comment", str(record["pr"]), "--body", text], cwd=repo, env=gh_env(),
+                       capture_output=True, text=True)
+
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -735,8 +998,11 @@ def main() -> None:
     sub.add_parser("smoke", help="check the seat login in Docker and the tester's write limit (~1 min)")
     a = sub.add_parser("approve"); a.add_argument("--run", required=True)
     a = sub.add_parser("build"); a.add_argument("--run", required=True)
+    a = sub.add_parser("fix", help="fix chosen review/CI findings on an open PR (tester, then fixer)")
+    a.add_argument("--repo", required=True); a.add_argument("--pr", required=True, type=int)
     args = p.parse_args()
-    {"smoke": cmd_smoke, "plan": cmd_plan, "approve": cmd_approve, "build": cmd_build}[args.cmd](args)
+    {"smoke": cmd_smoke, "plan": cmd_plan, "approve": cmd_approve, "build": cmd_build,
+     "fix": cmd_fix}[args.cmd](args)
 
 
 if __name__ == "__main__":
