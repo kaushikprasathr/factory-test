@@ -56,11 +56,13 @@ PLAN_PROMPT = (HERE / "prompts" / "plan.md").read_text()
 STAGE_TOOLS = {
     # Planner: read only. The repo is also mounted read-only; the plan comes back as its reply.
     "plan": {"tools": "Read,Grep,Glob", "allow": ["Read", "Grep", "Glob"], "deny": [], "repo_ro": True},
-    # Tester: may write only under tests/, and may run only pytest.
+    # Tester: may write only under tests/, and may run only pytest (plus Claude Code's built-in
+    # read-only commands such as cat and ls, which dontAsk mode always allows).
     "test": {"tools": "Read,Grep,Glob,Edit,Write,Bash",
              "allow": ["Read", "Grep", "Glob", "Edit(tests/**)", "Write(tests/**)", "Bash(uv run pytest *)"],
              "deny": [], "repo_ro": False},
-    # Builder: may write anything except tests/, and may run only `uv run ...`.
+    # Builder: may write anything except tests/, and may run only `uv run ...` (plus the same
+    # built-in read-only commands).
     "build": {"tools": "Read,Grep,Glob,Edit,Write,Bash",
               "allow": ["Read", "Grep", "Glob", "Edit", "Write", "Bash(uv run *)"],
               "deny": ["Edit(tests/**)", "Write(tests/**)"], "repo_ro": False},
@@ -752,7 +754,7 @@ def collect_findings(repo: Path, pr: dict) -> list[dict]:
     """Open review threads from Claude review, failed CI checks, and trusted "/fix" notes since the last push."""
     owner, name = pr["nameWithOwner"].split("/")
     q = ("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){"
-         "reviewThreads(first:100){nodes{isResolved isOutdated path line "
+         "reviewThreads(first:100){nodes{id isResolved isOutdated path line "
          "comments(first:1){nodes{author{login} body url}}}}}}}")
     data = gh_json(repo, "api", "graphql", "-f", f"query={q}", "-F", f"o={owner}", "-F", f"r={name}",
                    "-F", f"n={pr['number']}")
@@ -762,7 +764,7 @@ def collect_findings(repo: Path, pr: dict) -> list[dict]:
         if t["isResolved"] or t["isOutdated"] or (c.get("author") or {}).get("login") != REVIEW_BOT:
             continue
         findings.append({"source": "review", "path": t["path"], "line": t["line"],
-                         "text": c["body"].strip(), "url": c.get("url")})
+                         "text": c["body"].strip(), "url": c.get("url"), "thread_id": t["id"]})
     checks = subprocess.run(["gh", "pr", "checks", str(pr["number"]), "--json", "name,state,link"],
                             cwd=repo, env=gh_env(), capture_output=True, text=True)
     for ch in json.loads(checks.stdout or "[]"):
@@ -828,6 +830,29 @@ def findings_text(findings: list[dict]) -> str:
         where = f" in {f['path']} line {f['line']}" if f["path"] else ""
         out.append(f"### {f['id']} ({f['source']}{where})\n{f['text']}")
     return "\n\n".join(out)
+
+
+def reported_fixed(reply: str, chosen: list[dict]) -> list[str]:
+    """IDs the fixer reports as fixed ("F1: fixed"). "Not fixed", or no line at all, does not count."""
+    return [f["id"] for f in chosen
+            if re.search(rf"^[\s*-]*{f['id']}\b[\s:*—–-]*fixed\b", reply, re.M | re.I)
+            and not re.search(rf"^[\s*-]*{f['id']}\b[\s:*—–-]*not fixed\b", reply, re.M | re.I)]
+
+
+def resolve_threads(repo: Path, record: dict) -> None:
+    """Host-side, after the push: close the review threads this round fixed, so the next round does not
+    list them again. Claude review looks at the PR again and opens a new thread if a problem remains."""
+    q = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
+    record["threads_resolved"], record["threads_not_resolved"] = [], []
+    for f in record["findings"]:
+        if f["id"] not in record["fixed"] or not f.get("thread_id"):
+            continue
+        out = subprocess.run(["gh", "api", "graphql", "-f", f"query={q}", "-f", f"id={f['thread_id']}"],
+                             cwd=repo, env=gh_env(), capture_output=True, text=True)
+        record["threads_resolved" if out.returncode == 0 else "threads_not_resolved"].append(f["id"])
+    if record["threads_not_resolved"]:
+        print(f"Warning: could not close the review threads for {', '.join(record['threads_not_resolved'])}; "
+              "close them on GitHub, or skip them in the next round.")
 
 
 def cmd_fix(args: argparse.Namespace) -> None:
@@ -922,13 +947,16 @@ def cmd_fix(args: argparse.Namespace) -> None:
             + "Do NOT edit, add or delete anything under tests/. If a test is missing or wrong, do not write it: "
             "describe it under a final heading `## Proposed tests` (one line each), and the tester will handle it "
             "in the next round. Run tests with `uv run pytest -q` (only `uv run ...` commands are allowed). "
-            "Follow AGENTS.md. Do not commit or push. End with one line per finding: fixed, or not fixed and why.\n\n"
+            "Follow AGENTS.md. Do not commit or push. Before any proposed tests, write one line per finding, "
+            "exactly `F1: fixed` or `F1: not fixed, <why>`. Count a finding as fixed if the tester's change "
+            "already covers it.\n\n"
             + context
         )
         f_stage = run_stage("fix", BUILD_MODEL, repo, run_dir, msg, BUILD_BUDGET_USD)
         reply = f_stage.pop("reply")
         record["fix_stage"] = f_stage
         record["fixer_reply"] = reply[-3000:]
+        record["fixed"] = reported_fixed(reply, chosen)
         m = re.search(r"^##\s*Proposed tests\s*$(.*)", reply, re.M | re.S)
         record["proposed_tests"] = m.group(1).strip()[:2000] if m else ""
 
@@ -958,8 +986,10 @@ def cmd_fix(args: argparse.Namespace) -> None:
             keep_partial_work(repo, record)
         save_record(run_dir, record)
         if record["status"] == "pushed":
+            resolve_threads(repo, record)
+            save_record(run_dir, record)
             post_fix_comment(repo, record)
-        print(json.dumps({k: record.get(k) for k in ("status", "round", "chosen", "host_tests", "coverage",
+        print(json.dumps({k: record.get(k) for k in ("status", "round", "chosen", "fixed", "threads_resolved", "host_tests", "coverage",
                                                      "proposed_tests")}, indent=2))
         if record["status"] != "pushed":
             print(f"Nothing pushed. Local work is on branch {branch}. Record: {run_dir}")
@@ -973,7 +1003,9 @@ def post_fix_comment(repo: Path, record: dict) -> None:
     body = (
         f"**Factory fix, round {record['round']} of {MAX_FIX_ROUNDS}** (run `{record['run_id']}`, "
         f"chosen by @{record['approval']['by']})\n\n"
-        f"- Findings fixed: {', '.join(record['chosen'])}\n"
+        f"- Findings fixed, as reported by the fixer: {', '.join(record['fixed']) or 'none'}\n"
+        f"- Chosen but not reported fixed: {', '.join(i for i in record['chosen'] if i not in record['fixed']) or 'none'}\n"
+        f"- Review threads closed: {', '.join(record['threads_resolved']) or 'none'}\n"
         f"- Tests changed by the tester: {', '.join(record['tests']['files']) or 'none'}"
         f" ({len(record['tests'].get('failing_before_fix', []))} failed before the fix)\n"
         f"- Fixer changed tests: {'yes' if record['fixer_changed_tests'] else 'no'}\n"

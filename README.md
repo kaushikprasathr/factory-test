@@ -13,8 +13,8 @@ Lean AI software factory (test). It turns a reviewed brief into a reviewed PR on
    - The plan comes back as the planner's reply, and the factory saves it to `runs/<id>/PLAN.md`.
 3. **Approve:** `uv run factory_run.py approve --run <id>`. The approver is your GitHub login.
 4. **Build:** `uv run factory_run.py build --run <id>`. Two agents run in Docker (Sonnet 5.6), in a fixed order:
-   - **Tester** writes the tests for every `AC-n` from the brief, before any code exists. It may write only under `tests/` and may run only `uv run pytest`. The host re-checks that, runs the new tests (those needing the new code should fail), and commits them first.
-   - **Builder** writes the code until all tests pass. It may not edit `tests/`, and may run only `uv run …` commands. The host re-checks.
+   - **Tester** writes the tests for every `AC-n` from the brief, before any code exists. It may write only under `tests/`, and may run only `uv run pytest` and Claude Code's built-in read-only commands (such as `cat` and `ls`). The host re-checks that, runs the new tests (those needing the new code should fail), and commits them first.
+   - **Builder** writes the code until all tests pass. It may not edit `tests/`, and may run only `uv run …` commands and the same read-only ones. The host re-checks.
    - The host runs the full suite and coverage, commits the code, pushes `factory/<id>` and opens a PR (two commits: tests, then code).
 5. **Review and merge:** CI and Claude review (`claude_review.yml` in the product repo) run on the PR. A human merges.
 6. **Fix (when review or CI finds problems):**
@@ -24,7 +24,7 @@ Lean AI software factory (test). It turns a reviewed brief into a reviewed PR on
    - The factory lists the open findings: unresolved Claude review comments, failed CI checks (with the end of their log), and `/fix …` notes from the owner, members or collaborators added since the last push. **You choose which to fix.** Your choice is recorded as the approval.
    - **Tester first:** it changes or adds tests for the chosen findings. A code problem gets a regression test that fails now. It may write only under `tests/`; the host commits the test changes first.
    - **Fixer next:** it changes the code until all tests pass. It may **not** change `tests/`. If it thinks a test is missing or wrong, it only proposes it; the proposals are posted on the PR for the next round.
-   - The host runs the full suite and pushes to the same branch. Commits carry `Factory-Run`, `Fix-Round` and `Approved-By` trailers. Then it posts a round summary and `/claude-review`, so the reviewer looks again.
+   - The host runs the full suite and pushes to the same branch. Commits carry `Factory-Run`, `Fix-Round` and `Approved-By` trailers. Then it closes the review threads the fixer reports as fixed, so the next round doesn't list them again, and posts a round summary and `/claude-review`. If a problem remains, the reviewer opens a new thread.
    - At most **2 fix rounds** per PR; after that a human takes over. If the tests fail or the fixer touched `tests/`, nothing is pushed.
 
 ## Setup (each developer)
