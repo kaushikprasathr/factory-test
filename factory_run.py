@@ -85,8 +85,9 @@ TESTER_COMMANDS = (
 )
 BUILDER_CHECK = (
     "If pyproject.toml has a [tool.ruff...] section, `uv run ruff check .` must pass too: fix what it finds in your "
-    "code, don't silence it. If a finding is in tests/, leave it and report it. If it has a [tool.mypy] section, "
-    "`uv run mypy` must pass as well: fix the types, don't use `# type: ignore`, `Any` or `cast` to hide an error."
+    "code, don't silence it or change ruff's settings. If a finding is in tests/, leave it and report it. If it has a [tool.mypy] section, "
+    "`uv run mypy` must pass as well: fix the types, don't hide an error with "
+    "`# type: ignore`, `Any`, `cast` or by changing mypy's settings."
 )
 
 STAGE_TOOLS["fixtest"] = STAGE_TOOLS["test"]  # fix round, tests: same limits as the tester
