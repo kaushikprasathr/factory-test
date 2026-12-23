@@ -22,7 +22,7 @@ Lean AI software factory (test). It turns a reviewed brief into a reviewed PR on
    uv run factory_run.py fix --repo ../provenant-test --pr <N>
    ```
    - The factory lists the open findings: unresolved Claude review comments, failed CI checks (with the end of their log), and `/fix …` notes from the owner, members or collaborators added since the last push. **You choose which to fix.** Your choice is recorded as the approval.
-   - **Tester first:** it changes or adds tests for the chosen findings. A code problem gets a regression test that fails now. It may write only under `tests/`; the host commits the test changes first.
+   - **Tester first:** it changes or adds tests for the chosen findings. A code problem gets a regression test that fails now. Findings about formatting, stray edits or missing documents get no test. It may write only under `tests/`; the host commits the test changes first.
    - **Fixer next:** it changes the code until all tests pass. It may **not** change `tests/`. If it thinks a test is missing or wrong, it only proposes it; the proposals are posted on the PR for the next round.
    - The host runs the full suite and pushes to the same branch. Commits carry `Factory-Run`, `Fix-Round` and `Approved-By` trailers. Then it closes the review threads the fixer reports as fixed, so the next round doesn't list them again, and posts a round summary and `/claude-review`. If a problem remains, the reviewer opens a new thread.
    - At most **2 fix rounds** per PR; after that a human takes over. If the tests fail or the fixer touched `tests/`, nothing is pushed.
