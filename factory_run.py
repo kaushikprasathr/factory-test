@@ -78,10 +78,16 @@ STAGE_TOOLS = {
 }
 
 
+# The permission rules refuse anything else. Saying so up front saves the turns an agent loses on refused calls.
+COMMAND_STYLE = (
+    "Run ONE command per Bash call, starting with `uv run`. Don't join commands (`;`, `&&`, `|`), add `echo`, `cd` or "
+    "`git`, or write a file from the shell (`>`): the whole call can be refused, which wastes a turn. Create and "
+    "change files only with the Write and Edit tools, and look at files with Read, Grep and Glob."
+)
 TESTER_COMMANDS = (
     "Run tests with `uv run pytest -q <file>`. If pyproject.toml has a [tool.ruff...] section, also run "
     "`uv run ruff check <file>` on every test file you changed and fix what it finds: the builder can't change "
-    "your files, so a finding left there stops the run. These are the only commands allowed."
+    "your files, so a finding left there stops the run. These are the only commands allowed. " + COMMAND_STYLE
 )
 BUILDER_CHECK = (
     "If pyproject.toml has a [tool.ruff...] section, `uv run ruff check .` must pass too: fix what it finds in your "
@@ -89,7 +95,7 @@ BUILDER_CHECK = (
     "`uv run mypy` must pass as well: fix the types, don't hide an error with "
     "`# type: ignore`, `Any`, `cast` or by changing mypy's settings. If scripts/security_check.py exists, "
     "`uv run python scripts/security_check.py` must pass too: fix the code, never use `# nosemgrep`, and don't change "
-    "the script or the rules in semgrep/ unless the brief asks for it."
+    "the script or the rules in semgrep/ unless the brief asks for it. " + COMMAND_STYLE
 )
 
 STAGE_TOOLS["fixtest"] = STAGE_TOOLS["test"]  # fix round, tests: same limits as the tester
@@ -404,6 +410,7 @@ def cmd_smoke_retry() -> None:
     print(json.dumps({k: r[k] for k in ("status", "seconds", "cost_usd", "turns", "permission_denials",
                                         "seat_limit_hit", "stopped", "reply")}, indent=2))
     print("\n" + "\n".join(f"{name}: {ok}" for name, ok in checks.items()))
+    print(f"Refused actions: {len(r['permission_denials'])} (each one wastes a turn; it doesn't fail this test)")
     if not all(checks.values()):
         sys.exit("Retry smoke test FAILED: see above and " + str(run_dir))
     print("Retry smoke test passed.")
