@@ -26,6 +26,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -286,6 +287,43 @@ def run_stage(stage: str, model: str, repo: Path, run_dir: Path, message: str, b
     }
 
 
+def merge_stages(first: dict, second: dict) -> dict:
+    """One record for a stage that ran twice: add up the usage, keep the outcome of the second run."""
+    merged = dict(second)
+    for k in ("seconds", "cost_usd", "prompt_tokens", "completion_tokens", "cache_read_tokens",
+              "cache_write_tokens", "turns", "budget_usd"):
+        merged[k] = round((first.get(k) or 0) + (second.get(k) or 0), 4)
+    merged["permission_denials"] = (first.get("permission_denials") or []) + (second.get("permission_denials") or [])
+    a, b = first.get("event_counts") or {}, second.get("event_counts") or {}
+    merged["event_counts"] = {k: a.get(k, 0) + b.get(k, 0) for k in {**a, **b}}
+    u, v = first.get("seat_usage"), second.get("seat_usage")
+    merged["seat_usage"] = {"first": (u or v)["first"], "last": (v or u)["last"]} if u or v else None
+    return merged
+
+
+def run_with_retry(stage: str, model: str, repo: Path, run_dir: Path, message: str, budget: float,
+                   find_problem: Callable[[], str | None]) -> dict:
+    """Run an agent stage, then the host's checks. If they fail, give the same agent the exact output, once.
+
+    find_problem returns the checks' output, or None if they pass or a retry must not happen.
+    The caller still runs its own final checks afterwards; this function never decides that a stage passed.
+    """
+    first = run_stage(stage, model, repo, run_dir, message, budget)
+    problem = None if first["stopped"] else find_problem()
+    if not problem:
+        return {**first, "retry": None}
+    print(f"The {stage} stage left a problem; sending it back to the same agent (the only retry):\n{problem[-600:]}")
+    second = run_stage(
+        stage, model, repo, run_dir,
+        f"{message}\n\n## Your first try failed these checks\n"
+        "Your earlier changes are still in the working tree. Fix only the problems below, under the same rules. "
+        "This is the only retry. Don't weaken, skip or silence a check to make it pass; if you can't fix a problem "
+        "within the rules, say why. Finish with the full final message asked for above, covering both tries.\n\n"
+        f"{problem}",
+        budget)
+    return {**merge_stages(first, second), "retry": problem}
+
+
 def cmd_smoke(args: argparse.Namespace) -> None:
     """Cheap check before a real run: the seat login works in Docker and the tester's write limit holds."""
     import shutil
@@ -498,26 +536,43 @@ def cmd_approve(args: argparse.Namespace) -> None:
     print(f"Approved by GitHub user {who['login']}" + (" (self-approval, recorded)." if self_approval else "."))
 
 
+# A stopped build with one of these statuses may be built again on the same approved plan.
+REBUILDABLE = {"tester_code_check_failed", "tester_out_of_scope", "no_tests_written", "test_error",
+               "builder_changed_tests", "code_check_failed", "build_failed", "build_error", "over_budget", "seat_limit"}
+ATTEMPT_KEYS = ("status", "branch", "tests", "test_stage", "build_stage", "host_tests", "code_check", "coverage",
+                "changed_files", "builder_changed_tests", "partial_commit", "build_factory_commit")
+
+
 def cmd_build(args: argparse.Namespace) -> None:
     run_dir = RUNS / args.run
     record = load_record(run_dir)
-    if record.get("status") != "approved":
+    if not record.get("approval"):
         sys.exit("Refusing to build: the plan has no recorded approval.")
+    rebuild = record.get("status") in REBUILDABLE
+    if record.get("status") != "approved" and not rebuild:
+        sys.exit(f"Refusing to build: this run is '{record.get('status')}'.")
     plan = (run_dir / "PLAN.md").read_text()
     sha = __import__("hashlib").sha256(plan.encode()).hexdigest()
     if sha != record["approval"]["plan_sha256"]:
         sys.exit("Refusing to build: PLAN.md changed after approval.")
-    record["build_factory_commit"] = factory_commit()
+    this_factory = factory_commit()
     repo = Path(record["repo"])
     # main may have moved (another founder merged). Build from the planned commit anyway;
     # GitHub's up-to-date rule and CI then test this change combined with the new main.
     record["main_at_build"] = ensure_current(repo, "The product repo")
+    if rebuild:  # keep the old attempt in the record and on its own local branch, and start fresh
+        record.setdefault("attempts", []).append({k: record.pop(k) for k in ATTEMPT_KEYS if k in record})
+    attempt = len(record.get("attempts", [])) + 1
+    record["build_factory_commit"] = this_factory
     record["main_moved_since_plan"] = record["main_at_build"] != record["start_commit"]
     if record["main_moved_since_plan"]:
         print("Note: main moved since planning. Building from the planned commit; "
               "the PR will need 'Update branch' and CI will re-test the combined code.")
 
-    branch = f"factory/{record['run_id']}"
+    branch = f"factory/{record['run_id']}" + (f"-{attempt}" if attempt > 1 else "")
+    if rebuild:
+        print(f"Build attempt {attempt} on the same approved plan, on branch {branch}. "
+              f"The last attempt ({record['attempts'][-1]['status']}) stays on {record['attempts'][-1]['branch']}.")
     git(repo, "checkout", "-q", "-b", branch, record["start_commit"])
     record["branch"] = branch
     record["status"] = "building"
@@ -529,6 +584,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         git(repo, "checkout", "-q", "main")
         save_record(run_dir, record)
         print(json.dumps({k: record.get(k) for k in ("status", "branch", "tests")}, indent=2))
+        print_rebuild_hint(record)
         return
 
     # Stage 2: the builder writes the code until those tests pass. It may not change tests/.
@@ -543,7 +599,8 @@ def cmd_build(args: argparse.Namespace) -> None:
         "Follow AGENTS.md. Do not commit, push, or create files outside the repository.\n\n"
         f"## Brief\n{record['brief_text']}\n\n## Approved plan\n{plan}"
     )
-    record["build_stage"] = run_stage("build", BUILD_MODEL, repo, run_dir, msg, BUILD_BUDGET_USD)
+    record["build_stage"] = run_with_retry("build", BUILD_MODEL, repo, run_dir, msg, BUILD_BUDGET_USD,
+                                           lambda: tests_and_code_problem(repo, record["tests"]["commit"]))
     record["build_stage"]["reply"] = record["build_stage"]["reply"][-2000:]
 
     # Host-side verification and commit: the agents never commit.
@@ -585,6 +642,14 @@ def cmd_build(args: argparse.Namespace) -> None:
     git(repo, "checkout", "-q", "main")
     save_record(run_dir, record)
     print(json.dumps({k: record.get(k) for k in ("status", "branch", "pr_url", "host_tests", "code_check", "build_stage")}, indent=2))
+    print_rebuild_hint(record)
+
+
+def print_rebuild_hint(record: dict) -> None:
+    if record["status"] in REBUILDABLE:
+        print(f"\nStopped: {record['status']}. No PR was opened; the work is on local branch {record['branch']}.\n"
+              f"Look at what went wrong first. To build again on the same approved plan:\n"
+              f"  uv run factory_run.py build --run {record['run_id']}")
 
 
 def changed_paths(repo: Path, since: str, prefix: str, inside: bool = True) -> list[str]:
@@ -597,6 +662,7 @@ def changed_paths(repo: Path, since: str, prefix: str, inside: bool = True) -> l
 def run_pytest_junit(repo: Path, out: Path, files: list[str]) -> dict:
     """Run pytest on some files; return per-test outcomes from the JUnit report."""
     import xml.etree.ElementTree as ET
+    out.unlink(missing_ok=True)  # never read the report of an earlier attempt
     proc = subprocess.run(["uv", "run", "--quiet", "pytest", "-q", f"--junitxml={out}", *files],
                           cwd=repo, capture_output=True, text=True)
     outcomes: dict[str, str] = {}
@@ -638,6 +704,32 @@ def check_failed(check: dict | None) -> bool:
     return check is not None and not check["ok"]
 
 
+def tests_and_code_problem(repo: Path, tests_since: str, code: bool = True) -> str | None:
+    """What the builder must still fix: failing tests, ruff findings. None if clean, or if it changed tests/ (no retry)."""
+    if changed_paths(repo, tests_since, "tests/"):
+        return None
+    problems = []
+    test = subprocess.run(["uv", "run", "--quiet", "pytest", "-q", "--tb=short"], cwd=repo, capture_output=True, text=True)
+    if test.returncode != 0:
+        problems.append(f"### Failing tests (`uv run pytest -q`)\n{(test.stdout + test.stderr).strip()[-4000:]}")
+    if code and check_failed(check := code_check(repo)):
+        problems.append(f"### Ruff findings (`uv run ruff check .`)\n{check['output']}")
+    return "\n\n".join(problems) or None
+
+
+def test_files_problem(repo: Path) -> str | None:
+    """Ruff findings in the tester's files. None if clean, or if it changed something outside tests/ (no retry)."""
+    files = [p for p in changed_paths(repo, "HEAD", "tests/") if p.endswith(".py")]
+    if not files or changed_paths(repo, "HEAD", "tests/", inside=False):
+        return None
+    check = code_check(repo, files)
+    return f"### Ruff findings (`uv run ruff check <file>`)\n{check['output']}" if check_failed(check) else None
+
+
+def retry_text(stage: dict) -> str:
+    return "yes" if (stage or {}).get("retry") else "no"
+
+
 def check_text(check: dict | None) -> str:
     return "not used in this repo" if check is None else "passed" if check["ok"] else "failed"
 
@@ -665,7 +757,7 @@ def run_tester(repo: Path, run_dir: Path, record: dict, plan: str) -> bool:
         "Do not commit or push. Finish with the list of test names and the AC each covers.\n\n"
         f"## Brief\n{record['brief_text']}\n\n## Approved plan (for names and file paths)\n{plan}"
     )
-    stage = run_stage("test", TEST_MODEL, repo, run_dir, msg, TEST_BUDGET_USD)
+    stage = run_with_retry("test", TEST_MODEL, repo, run_dir, msg, TEST_BUDGET_USD, lambda: test_files_problem(repo))
     stage["reply"] = stage["reply"][-2000:]
     record["test_stage"] = stage
     outside = changed_paths(repo, "HEAD", "tests/", inside=False)
@@ -765,6 +857,8 @@ def open_pr(repo: Path, record: dict, plan: str) -> None:
         f"| AC without a test | {', '.join(t.get('criteria_without_test', [])) or 'none'} |\n"
         f"| Builder changed tests | {'yes' if record.get('builder_changed_tests') else 'no'} |\n"
         f"| Host tests | {' '.join(record['host_tests']['tail'])} |\n"
+        f"| Sent back once by the factory's checks | tester: {retry_text(t_stage)}, builder: {retry_text(b)} |\n"
+        f"| Build attempt | {len(record.get('attempts', [])) + 1} |\n"
         f"| Code check (ruff) | {check_text(record.get('code_check'))} |\n"
         f"| Coverage of app/ | {str(record.get('coverage')) + '%' if record.get('coverage') is not None else 'n/a'} |\n\n"
         f"<details><summary>Approved plan</summary>\n\n{plan}\n</details>\n\n"
@@ -965,7 +1059,8 @@ def cmd_fix(args: argparse.Namespace) -> None:
             f"{TESTER_COMMANDS} Do not commit. "
             "Finish with a list: finding → test name → fails or passes now.\n\n" + context
         )
-        t_stage = run_stage("fixtest", TEST_MODEL, repo, run_dir, msg, TEST_BUDGET_USD)
+        t_stage = run_with_retry("fixtest", TEST_MODEL, repo, run_dir, msg, TEST_BUDGET_USD,
+                                 lambda: test_files_problem(repo) if clean_at_start else None)
         t_stage["reply"] = t_stage["reply"][-3000:]
         record["test_stage"] = t_stage
         outside = changed_paths(repo, "HEAD", "tests/", inside=False)
@@ -1012,7 +1107,8 @@ def cmd_fix(args: argparse.Namespace) -> None:
             "already covers it.\n\n"
             + context
         )
-        f_stage = run_stage("fix", BUILD_MODEL, repo, run_dir, msg, BUILD_BUDGET_USD)
+        f_stage = run_with_retry("fix", BUILD_MODEL, repo, run_dir, msg, BUILD_BUDGET_USD,
+                                 lambda: tests_and_code_problem(repo, tests_commit, code=clean_at_start))
         reply = f_stage.pop("reply")
         record["fix_stage"] = f_stage
         record["fixer_reply"] = reply[-3000:]
@@ -1073,6 +1169,7 @@ def post_fix_comment(repo: Path, record: dict) -> None:
         f"- Tests changed by the tester: {', '.join(record['tests']['files']) or 'none'}"
         f" ({len(record['tests'].get('failing_before_fix', []))} failed before the fix)\n"
         f"- Fixer changed tests: {'yes' if record['fixer_changed_tests'] else 'no'}\n"
+        f"- Sent back once by the factory's checks: tester {retry_text(t)}, fixer {retry_text(f)}\n"
         f"- Code check (ruff): {check_text(record.get('code_check'))}\n"
         f"- Host tests: {' '.join(record['host_tests']['tail'])}; coverage of app/: "
         f"{str(record.get('coverage')) + '%' if record.get('coverage') is not None else 'n/a'}\n"

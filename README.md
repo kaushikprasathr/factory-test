@@ -15,7 +15,9 @@ Lean AI software factory (test). It turns a reviewed brief into a reviewed PR on
 4. **Build:** `uv run factory_run.py build --run <id>`. Two agents run in Docker (Sonnet 5.6), in a fixed order:
    - **Tester** writes the tests for every `AC-n` from the brief, before any code exists. It may write only under `tests/`, and may run only `uv run pytest`, `uv run ruff check` and Claude Code's built-in read-only commands (such as `cat` and `ls`). The host re-checks that, runs the new tests (those needing the new code should fail), and commits them first.
    - **Builder** writes the code until all tests pass. It may not edit `tests/`, and may run only `uv run …` commands and the same read-only ones. The host re-checks.
-   - **Code check:** if the product repo has ruff settings (`[tool.ruff…]` in `pyproject.toml`), the host runs ruff on the new tests before the builder starts, and on the whole repo after it. A problem stops the run and no PR opens. Fix rounds do the same for new problems.
+   - **Code check:** if the product repo has ruff settings (`[tool.ruff…]` in `pyproject.toml`), the host runs ruff on the new tests before the builder starts, and on the whole repo after it. Fix rounds do the same for new problems.
+   - **One retry:** if ruff or the tests fail, the factory sends the exact output back to the same agent, once, with the same limits. If it still fails, the run stops and no PR opens. An agent that broke its limits (for example the builder changed `tests/`) gets no retry.
+   - **Build again:** after a stopped build, look at what went wrong, then run the same `build --run <id>` command. It uses the same approved plan on a fresh branch (`factory/<id>-2`); the old attempt stays on its local branch and in the run record.
    - The host runs the full suite and coverage, commits the code, pushes `factory/<id>` and opens a PR (two commits: tests, then code).
 5. **Review and merge:** CI and Claude review (`claude_review.yml` in the product repo) run on the PR. A human merges.
 6. **Fix (when review or CI finds problems):**
