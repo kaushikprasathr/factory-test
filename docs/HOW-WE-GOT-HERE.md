@@ -1,10 +1,10 @@
-# How we got here: the AI software factory, Dec 9–15, 2026
+# How we got here: the AI software factory, Dec 9–23, 2026
 
 This file explains **why** the factory looks the way it does: what we tried, what we measured,
 what we decided and what is still open. Read it before changing the design.
 
 - **Author:** Kaushik (technical co-founder), with Claude Code as pair.
-- **Status:** working prototype and proposal for the founders' meeting on **Thu Dec 17, 2026**.
+- **Status:** working prototype. Shown at the founders' meeting on Dec 18, 2026; moved to Claude Code on Team seats on Dec 23 (step 11).
   Deb's briefing (*AI Software Factory: Two Architectures*) was a proposal for discussion, not a
   final decision. Nothing here is final until the founders agree.
 - **Labels used below:** **Decided** (Kaushik decided, within the prototype) ·
@@ -216,11 +216,48 @@ Compared with using Claude Code by hand:
 
 ---
 
+### Step 11: No API key: Claude Code on Team seats (Dec 18–23)
+
+- **Why:** after the Dec 18 meeting, Deb asked for a factory without separate API keys (his guide *AI Software Factory: Team Plan, No API Key*), using our $20 Team standard seats. The guide was input, not a decision.
+- **Options:**
+  - A: OpenHands driving Claude Code (`ACPAgent`). Rejected: it auto-approves every action, so our tool presets and hooks no longer apply, and it goes through the Agent SDK, which should use API keys.
+  - **B: our script + Claude Code headless (`claude -p`) in Docker.** Chosen.
+  - C: Deb's guide as written, one Claude session running subagents. Not tested: the steps would be enforced by a prompt, not by code.
+- **B in the playground (Dec 20):**
+  - The UK National Insurance number brief went end to end: plan → approve → test → build → PR #17. CI and review passed, and it was merged.
+  - Plan 70 s, test 58 s, build 29 s.
+  - $0 extra; about 4% of the seat's 5-hour window.
+  - Every host check held. Claude Code's permission rules refused 2 shell commands during the run, and both agents switched to their read tools.
+- **What replaced what:**
+
+| Job | OpenHands | Claude Code |
+|---|---|---|
+| Worker | SDK `Agent` + `Conversation` | `claude -p`, started by our script |
+| Login | API key | Seat token (`claude setup-token`); the API key is never passed in |
+| Sandbox | OpenHands agent-server image | Our `Dockerfile`; repo only; planner mount read-only |
+| Planner limits | Planning tools (editor limited to PLAN.md) | Read/Grep/Glob only; reply saved as PLAN.md |
+| Plan format | OpenHands planning prompt | `prompts/plan.md` (from the E8 plan skill) |
+| Tester / builder limits | Hook on the file editor; host check | Permission rules refuse writes and commands as they happen; host check still runs |
+| Budget | Real dollars | Estimated dollars + turn limit + seat limits |
+| Run log | SDK events → callback | `stream-json` lines → same `.jsonl` files |
+
+- **AI review (Dec 23):**
+  - Claude review (`claude-code-action` on a seat token) replaced PR-Agent: provenant-test #18, #19.
+  - On the planted-bug PR #7 it found **6 of 6** (PR-Agent 5 of 6). It found the missing feature doc, because it reads the whole checkout, not only the diff. It also corrected a wrong claim (spaced IBANs are blocked by accident) and found a new real bug (lowercase IBANs get through).
+  - Caveat: it uses the newer Sonnet 5.6.
+- **Reviewing its own workflow,** Claude review found:
+  - the action defaults to "auto" mode, so `--allowedTools` didn't restrict anything;
+  - `gh pr comment` could let a prompt injection post the seat token publicly.
+
+  Fixed with strict permissions, a summary posted by a plain workflow step, and a sandbox with secret scrubbing.
+- **Result:** no API key is left in the factory or in CI.
+
 ## 4. Decisions at a glance
 
 | Decision | Why | Evidence | Status |
 |---|---|---|---|
-| Our own CLI (`factory_run.py`) on the OpenHands SDK, not a chat UI | Our code must enforce the steps; a chat app doesn't | E1, E2 | Decided (prototype) |
+| Our own CLI (`factory_run.py`), not a chat UI | Our code must enforce the steps; a chat app doesn't | E1, E2 | Decided (prototype) |
+| Agents are Claude Code headless on Team seats, not OpenHands + API key | No API cost; same workflow; stricter tool limits | Step 11 | Decided |
 | Agents run in Docker, pinned image | Same environment on every laptop; isolation | E2 | Decided |
 | Planner is read-only by its tool set | Enforced, not requested | E2 | Decided |
 | No build without approval of the exact plan; approver = GitHub login | Traceable, tamper-evident approval | E2, E3 | Decided |
@@ -232,12 +269,11 @@ Compared with using Claude Code by hand:
 | Budget per stage; over budget is recorded, not a crash | Cost control | Capability test 1 | Decided |
 | Structured briefs with `AC-n`, `/new-brief`, CI brief check | Planner stops guessing; requirements trace to tests | E5 | Decided |
 | Three agents in a fixed order: planner → tester → builder | Separate test writer catches weak tests; fixed order is auditable | Capability test 2, E7 | Decided (prototype) |
-| PR-Agent as advisory reviewer | 5/6 planted problems, ~3¢, <1 min; has false positives | E6, E6b | Decided |
+| Claude review as advisory reviewer (replaced PR-Agent) | 6/6 planted problems on a seat; PR-Agent 5/6 with an API key | E6, step 11 | Decided |
 | Deterministic checks block, AI advises | Blocking checks must always be right | E6 (missed file), PR #8 false alarm | Decided |
 | Product merges on a joint call; Deb can join | Shared ownership of the product | — | Proposal for Deb |
 | Railway first, cloud later | Deb's direction | Deb | Existing direction |
-| Run records in Railway Postgres (not Supabase) | Fewer vendors | — | Proposal |
-| One shared OpenHands server | Needs one container per run (no isolation today) | Capability test 4 | Open |
+| Run records in Supabase | Shared run history for both founders | — | Proposal |
 | Local laptop vs cloud for running agents | — | — | Open |
 
 ## 5. Costs we measured
@@ -249,8 +285,11 @@ Compared with using Claude Code by hand:
 | Credit cards (13 AC) | $0.91 | — | $0.15 | $1.06 |
 | IBAN (10 AC, with tester) | $1.40 | $0.50 | $0.12 | $2.02 |
 | PR-Agent review | | | | ~$0.02–0.03 each |
+| UK NI number, Claude Code on a seat (Dec 20) | $0.38* | $0.17* | $0.09* | $0 billed |
 
 Planning is the most expensive step: it reads the whole knowledge base and writes a long plan.
+
+\* Claude Code's API-equivalent estimate; on a seat nothing is billed. The run used about 4% of the 5-hour seat window.
 
 ## 6. How we evaluate a new tool
 
@@ -265,11 +304,11 @@ The rule from Deb's briefing: **one tool per job → test → score → expand.*
 - Ruff and Pyright in CI (blocking); AC-n and feature-doc check in CI (blocking).
 - Context7 and a plan skill for the planner (compare plans with and without).
 - A brief that does **not** spell out its traps, to see if the tester finds them alone.
-- Repair loop (max 2 rounds) and a `revise` command for changing an open PR.
+- `fix` command (next): review findings and CI failures → tester (test changes) → fixer (code) → same PR, max 2 rounds.
 - GitHub PR approval with a second account (Vishal); test on Vishal's laptop.
-- Two factory runs in parallel; run records in Railway Postgres.
+- Two factory runs in parallel; run records in Supabase.
 - Security scans from Deb's list (Semgrep, CodeQL, Trivy), Reviewdog, ASSERT, Playwright, Langfuse.
-- Compare with the Claude Agent SDK before committing to OpenHands for production.
+- Seat usage per week once real app work starts.
 
 ## 8. Where to find things
 
@@ -278,7 +317,8 @@ The rule from Deb's briefing: **one tool per job → test → score → expand.*
 | Factory script and rules | `factory_run.py`, `README.md` (this repo) |
 | Product rules for agents | `provenant-test/AGENTS.md`, `docs/knowledge/`, `docs/decisions/` |
 | Brief template, brief builder, brief check | `provenant-test/briefs/TEMPLATE.md`, `.claude/skills/new-brief/`, `scripts/check_briefs.py` |
-| PR-Agent workflow | `provenant-test/.github/workflows/pr_agent.yml` |
+| Claude review workflow | `provenant-test/.github/workflows/claude_review.yml` |
+| Agents' Docker image, plan template | `Dockerfile`, `prompts/plan.md` (this repo) |
 | Overview with diagrams, comparison table, backlog, agent toolkit | Artifact "AI Factory overview" (Kaushik can share the link) |
 | Detailed experiment log, capability scripts, PR-Agent answer key, test scoring script | Kaushik's local playground (`openhands/LEARNINGS.md`, `sdk-lab/`, `pr-agent-lab/`, `tester-lab/`); not in a repo yet |
-| PRs referred to above | `factory-test` #1–#6; `provenant-test` #1–#11 |
+| PRs referred to above | `factory-test` #1–#10; `provenant-test` #1–#19 |

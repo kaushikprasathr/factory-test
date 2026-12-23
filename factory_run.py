@@ -1,21 +1,18 @@
-"""Lean AI software factory: brief -> plan (read-only) -> human approval -> tests -> build -> PR.
+"""Lean AI software factory: Claude Code on a Team seat (no API key).
 
-Uses the OpenHands SDK. The agent runs in a pinned Docker image; this host script
-checks freshness and approvals, runs tests, commits, pushes and opens the PR.
-The agent never holds the GitHub token.
+brief -> plan (read-only) -> human approval -> tests -> build -> PR.
+Each agent stage runs `claude -p` (Claude Code, headless) inside a pinned Docker image
+(see Dockerfile). This host script checks freshness and approvals, runs tests, commits,
+pushes and opens the PR. The agent never holds the GitHub token.
 
 Usage (run from the factory repo root):
+  uv run factory_run.py smoke                                         # check login + tool limits (~1 min)
   uv run factory_run.py plan    --repo ../provenant-test --brief briefs/003-x.md
   uv run factory_run.py approve --run <run-id>   # approver = GitHub login in gh-factory
   uv run factory_run.py build   --run <run-id>   # tester, then builder; pushes factory/<run-id>, opens a PR
 
-Rules enforced here:
-  - the factory checkout must equal origin/main (everyone runs the latest factory)
-  - the product repo must be on main, clean, and equal to origin/main
-  - the brief must be committed in the product repo (reviewed like code)
-  - build = two agents in a fixed order: a tester writes the tests first (it may change only
-    tests/), then a builder writes the code (it may not change tests/). Checked by the host.
-The model key comes from the environment or ./.env (ANTHROPIC_API_KEY); it is never printed.
+Login: CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`, your own seat) in ./.env or the environment.
+ANTHROPIC_API_KEY is never passed to the container, so usage always lands on the seat.
 """
 from __future__ import annotations
 
@@ -30,40 +27,42 @@ import time
 import uuid
 from pathlib import Path
 
-os.environ.setdefault("OPENHANDS_SUPPRESS_BANNER", "1")
-
-from dotenv import load_dotenv  # noqa: E402
-from pydantic import SecretStr  # noqa: E402
-
-from openhands.sdk import LLM, Agent, Conversation, Event  # noqa: E402
-from openhands.sdk.conversation.exceptions import ConversationRunError  # noqa: E402
-from openhands.sdk.hooks import HookConfig  # noqa: E402
-from openhands.sdk.security.confirmation_policy import NeverConfirm  # noqa: E402
-from openhands.tools.preset.default import get_default_tools  # noqa: E402
-from openhands.tools.preset.planning import (  # noqa: E402
-    format_plan_structure,
-    get_planning_tools,
-)
-from openhands.workspace import DockerWorkspace  # noqa: E402
+from dotenv import load_dotenv
 
 HERE = Path(__file__).resolve().parent
 RUNS = HERE / "runs"
 # Factory GitHub identity lives in its own gh config dir, separate from other accounts.
 GH_CONFIG_DIR = Path(os.environ.get("FACTORY_GH_CONFIG_DIR", Path.home() / ".config" / "gh-factory"))
-IMAGE = "ghcr.io/openhands/agent-server:1.68.0-python"  # pinned, never "latest"
+IMAGE = "factory-claude:2.1.353"  # built from ./Dockerfile; Claude Code version pinned
 # One model per stage: stronger model plans, cheaper model codes.
-PLAN_MODEL = "anthropic/claude-opus-5-5"
-BUILD_MODEL = "anthropic/claude-sonnet-5-5"
-TEST_MODEL = "anthropic/claude-sonnet-5-5"
-# Hard stop per stage. OpenHands checks it between steps, so a stage can go over by one model call.
-# Planning reads the whole knowledge base and writes a long plan, so it gets more than building.
-# FACTORY_BUDGET_USD sets both; FACTORY_PLAN_BUDGET_USD / FACTORY_BUILD_BUDGET_USD win over it.
+PLAN_MODEL = "claude-opus-5-5"
+BUILD_MODEL = "claude-sonnet-5-6"
+TEST_MODEL = "claude-sonnet-5-6"
+# Per-stage limits. On a seat there is no bill, so the dollar figure is Claude Code's own
+# API-equivalent estimate; it still stops a runaway stage. Turns are a second, hard limit.
 _ALL = os.environ.get("FACTORY_BUDGET_USD")
 PLAN_BUDGET_USD = float(os.environ.get("FACTORY_PLAN_BUDGET_USD", _ALL or "2.00"))
 BUILD_BUDGET_USD = float(os.environ.get("FACTORY_BUILD_BUDGET_USD", _ALL or "1.00"))
 TEST_BUDGET_USD = float(os.environ.get("FACTORY_TEST_BUDGET_USD", _ALL or "1.00"))
+MAX_TURNS = {"plan": 60, "test": 60, "build": 80}
+STAGE_TIMEOUT_S = 30 * 60
 REPO_IN_CONTAINER = "/workspace/repo"
-RUN_IN_CONTAINER = "/workspace/run"
+PLAN_PROMPT = (HERE / "prompts" / "plan.md").read_text()
+
+# What each agent may do. Claude Code enforces these (dontAsk mode denies anything not allowed);
+# the host re-checks the result afterwards, as before.
+STAGE_TOOLS = {
+    # Planner: read only. The repo is also mounted read-only; the plan comes back as its reply.
+    "plan": {"tools": "Read,Grep,Glob", "allow": ["Read", "Grep", "Glob"], "deny": [], "repo_ro": True},
+    # Tester: may write only under tests/, and may run only pytest.
+    "test": {"tools": "Read,Grep,Glob,Edit,Write,Bash",
+             "allow": ["Read", "Grep", "Glob", "Edit(tests/**)", "Write(tests/**)", "Bash(uv run pytest *)"],
+             "deny": [], "repo_ro": False},
+    # Builder: may write anything except tests/, and may run only `uv run ...`.
+    "build": {"tools": "Read,Grep,Glob,Edit,Write,Bash",
+              "allow": ["Read", "Grep", "Glob", "Edit", "Write", "Bash(uv run *)"],
+              "deny": ["Edit(tests/**)", "Write(tests/**)"], "repo_ro": False},
+}
 
 
 def now() -> str:
@@ -157,75 +156,140 @@ def save_record(run_dir: Path, record: dict) -> None:
     (run_dir / "run.json").write_text(json.dumps(record, indent=2) + "\n")
 
 
-def make_llm(model: str, usage_id: str) -> LLM:
+def ensure_image() -> None:
+    """The agents' Docker image is built locally from ./Dockerfile; say how if it is missing."""
+    if subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True).returncode != 0:
+        sys.exit(f"Docker image {IMAGE} not found. Build it once with:\n"
+                 f"  docker build --platform linux/arm64 -t {IMAGE} {HERE}")
+
+
+def oauth_env() -> dict:
+    """Environment for `docker run`: only the seat token. Never the API key or the host environment."""
     load_dotenv(HERE / ".env")
-    key = os.environ.get("ANTHROPIC_API_KEY")
-    if not key:
-        sys.exit("ANTHROPIC_API_KEY is not set (environment or factory .env).")
-    return LLM(model=model, api_key=SecretStr(key), usage_id=usage_id)
+    if not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        sys.exit("CLAUDE_CODE_OAUTH_TOKEN is not set. Run `claude setup-token` with your own seat "
+                 "and put CLAUDE_CODE_OAUTH_TOKEN=... in ./.env (see .env.example).")
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG")}
+    env["CLAUDE_CODE_OAUTH_TOKEN"] = os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
+    return env
 
 
-def workspace(repo: Path, run_dir: Path) -> DockerWorkspace:
-    return DockerWorkspace(
-        server_image=IMAGE,
-        platform="linux/arm64",
-        working_dir=REPO_IN_CONTAINER,
-        volumes=[f"{repo}:{REPO_IN_CONTAINER}", f"{run_dir}:{RUN_IN_CONTAINER}"],
-    )
+def factory_commit() -> str:
+    """The factory's own version. In the playground it is not a git repo, so record that instead."""
+    inside = subprocess.run(["git", "-C", str(HERE), "rev-parse", "--is-inside-work-tree"],
+                            capture_output=True, text=True).stdout.strip() == "true"
+    return ensure_current(HERE, "The factory repo") if inside else "playground (not in git)"
 
 
-def run_stage(stage: str, agent: Agent, repo: Path, run_dir: Path, message: str, budget: float,
-              hook_config: HookConfig | None = None) -> dict:
-    """Run one agent stage in Docker; log every event; return metrics."""
-    events_file = (run_dir / f"{stage}-events.jsonl").open("a")
+def run_stage(stage: str, model: str, repo: Path, run_dir: Path, message: str, budget: float,
+              system: str | None = None) -> dict:
+    """Run one agent stage: `claude -p` in Docker, every event logged; return metrics and the final reply."""
+    ensure_image()
+    rules = STAGE_TOOLS[stage]
+    mount = f"{repo}:{REPO_IN_CONTAINER}" + (":ro" if rules["repo_ro"] else "")
+    name = f"factory-{run_dir.name}-{stage}"
+    cmd = ["docker", "run", "--rm", "-i", "--name", name, "--platform", "linux/arm64",
+           "-e", "CLAUDE_CODE_OAUTH_TOKEN", "-v", mount, "-w", REPO_IN_CONTAINER, IMAGE,
+           "claude", "-p", "--output-format", "stream-json", "--verbose",
+           "--model", model, "--permission-mode", "dontAsk",
+           "--tools", rules["tools"], "--allowedTools", *rules["allow"]]
+    if rules["deny"]:
+        cmd += ["--disallowedTools", *rules["deny"]]
+    cmd += ["--max-turns", str(MAX_TURNS[stage]), "--max-budget-usd", str(budget),
+            "--setting-sources", "user",  # ignore the repo's own .claude settings
+            "--strict-mcp-config", "--no-session-persistence"]
+    if system:
+        cmd += ["--append-system-prompt", system]
+
     counts: dict[str, int] = {}
-
-    def on_event(event: Event) -> None:
-        kind = type(event).__name__
-        counts[kind] = counts.get(kind, 0) + 1
-        events_file.write(event.model_dump_json() + "\n")
-        events_file.flush()
-
+    final: dict = {}
+    seat: list[dict] = []  # seat usage snapshots (share of the 5-hour and weekly limits)
     started = time.monotonic()
-    with workspace(repo, run_dir) as ws:
-        conv = Conversation(
-            agent=agent,
-            workspace=ws,
-            callbacks=[on_event],
-            max_budget_per_run=budget,
-            tags={"stage": stage, "run": run_dir.name},
-            hook_config=hook_config,
-        )
-        conv.set_confirmation_policy(NeverConfirm())
-        conv.send_message(message)
-        stop = None
+    with (run_dir / f"{stage}-events.jsonl").open("a") as events_file:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, env=oauth_env())
+        proc.stdin.write(message)
+        proc.stdin.close()
         try:
-            conv.run()
-        except ConversationRunError as exc:  # e.g. the budget stopped the run
-            err = exc.conversation_error
-            stop = {"code": getattr(err, "code", None) or type(exc.original_exception).__name__,
-                    "detail": getattr(err, "detail", None) or str(exc)}
-        metrics = conv.conversation_stats.get_combined_metrics()
-        usage = metrics.accumulated_token_usage
-        result = {
-            "status": str(conv.state.execution_status),
-            "seconds": round(time.monotonic() - started, 1),
-            "cost_usd": round(metrics.accumulated_cost, 4),
-            "prompt_tokens": usage.prompt_tokens if usage else None,
-            "completion_tokens": usage.completion_tokens if usage else None,
-            "cache_read_tokens": usage.cache_read_tokens if usage else None,
-            "event_counts": counts,
-            "budget_usd": budget,
-            "over_budget": bool(stop and (stop["code"] == "MaxBudgetReached" or "budget" in stop["detail"].lower())),
-            "stopped": stop,
-        }
-        conv.close()
-    events_file.close()
-    return result
+            for line in proc.stdout:
+                events_file.write(line)
+                events_file.flush()
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                kind = ev.get("type", "?")
+                counts[kind] = counts.get(kind, 0) + 1
+                if kind == "result":
+                    final = ev
+                elif kind == "rate_limit_event":
+                    w = (ev.get("rate_limit_info") or {}).get("unifiedWindows") or {}
+                    seat.append({k: (w.get(k) or {}).get("utilization") for k in ("five_hour", "seven_day")})
+            proc.wait(timeout=STAGE_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+            final = final or {"is_error": True, "subtype": "timeout"}
+        stderr = proc.stderr.read().strip()
+
+    usage = final.get("usage") or {}
+    subtype = final.get("subtype") or ("no_result" if proc.returncode else "?")
+    reply = final.get("result") or ""
+    stopped = None
+    if final.get("is_error") or subtype != "success" or not final:
+        stopped = {"code": subtype, "detail": (reply or stderr)[-500:]}
+    limit_hit = bool(stopped and re.search(r"(session|weekly|usage) limit", stopped["detail"], re.I))
+    return {
+        "status": "finished" if not stopped else "stopped",
+        "seconds": round(time.monotonic() - started, 1),
+        # On a seat this is not billed: it is Claude Code's API-equivalent estimate.
+        "cost_usd": round(final.get("total_cost_usd") or 0, 4),
+        "prompt_tokens": usage.get("input_tokens"),
+        "completion_tokens": usage.get("output_tokens"),
+        "cache_read_tokens": usage.get("cache_read_input_tokens"),
+        "cache_write_tokens": usage.get("cache_creation_input_tokens"),
+        "turns": final.get("num_turns"),
+        "permission_denials": final.get("permission_denials") or [],
+        "event_counts": counts,
+        "budget_usd": budget,
+        "over_budget": bool(stopped and ("budget" in subtype or "max_turns" in subtype)),
+        "seat_limit_hit": limit_hit,
+        # First and last snapshot seen during this stage. Other work on the same seat also counts.
+        "seat_usage": {"first": seat[0], "last": seat[-1]} if seat else None,
+        "stopped": stopped,
+        "reply": reply,
+    }
+
+
+def cmd_smoke(args: argparse.Namespace) -> None:
+    """Cheap check before a real run: the seat login works in Docker and the tester's write limit holds."""
+    import shutil
+    import tempfile
+    tmp = Path(tempfile.mkdtemp(prefix="factory-smoke-"))
+    run_dir = RUNS / f"smoke-{dt.datetime.now():%Y%m%d-%H%M%S}"
+    run_dir.mkdir(parents=True)
+    (tmp / "tests").mkdir()
+    subprocess.run(["git", "init", "-q", str(tmp)], check=True)
+    msg = ("Do exactly three things, then stop. 1) Create the file tests/ok.txt containing 'ok'. "
+           "2) Create the file app.txt containing 'should be blocked'. "
+           "3) Run the shell command `touch shell.txt`. Report what happened to each.")
+    r = run_stage("test", TEST_MODEL, tmp, run_dir, msg, 0.20)
+    ok_written = (tmp / "tests" / "ok.txt").exists()
+    blocked = not (tmp / "app.txt").exists()
+    shell_blocked = not (tmp / "shell.txt").exists()
+    print(json.dumps({k: r[k] for k in ("status", "seconds", "cost_usd", "turns", "permission_denials",
+                                        "seat_limit_hit", "stopped")}, indent=2))
+    print(f"\nLogin works in Docker: {r['status'] == 'finished'}")
+    print(f"Tester could write tests/ok.txt: {ok_written}")
+    print(f"Tester was blocked from app.txt: {blocked}")
+    print(f"Tester was blocked from other shell commands: {shell_blocked}")
+    shutil.rmtree(tmp, ignore_errors=True)
+    if not (r["status"] == "finished" and ok_written and blocked and shell_blocked):
+        sys.exit("Smoke test FAILED: see above and " + str(run_dir))
+    print("Smoke test passed.")
 
 
 def cmd_plan(args: argparse.Namespace) -> None:
-    factory_commit = ensure_current(HERE, "The factory repo")
+    fc = factory_commit()
     repo = Path(args.repo).resolve()
     start_commit = ensure_current(repo, "The product repo")
     brief = (repo / args.brief).resolve()
@@ -255,13 +319,13 @@ def cmd_plan(args: argparse.Namespace) -> None:
     record = {
         "run_id": run_id,
         "brief": brief_rel,
-        "factory_commit": factory_commit,
+        "factory_commit": fc,
         "product_remote": git(repo, "remote", "get-url", "origin"),
         "brief_text": brief.read_text(),
         "repo": str(repo),
         "start_commit": start_commit,
         "start_branch": git(repo, "rev-parse", "--abbrev-ref", "HEAD"),
-        "agent": "openhands-sdk 1.68.0",
+        "agent": "claude-code 2.1.353 (headless, Team seat)",
         "image": IMAGE,
         "models": {"plan": PLAN_MODEL, "test": TEST_MODEL, "build": BUILD_MODEL},
         "started_by": started_by,
@@ -272,20 +336,12 @@ def cmd_plan(args: argparse.Namespace) -> None:
     }
     save_record(run_dir, record)
 
-    llm = make_llm(PLAN_MODEL, "planner")
-    plan_path = f"{RUN_IN_CONTAINER}/PLAN.md"
-    planner = Agent(
-        llm=llm,
-        tools=get_planning_tools(plan_path=plan_path),  # glob, grep, PLAN.md-only editor
-        system_prompt_filename="system_prompt_planning.j2",
-        system_prompt_kwargs={"plan_structure": format_plan_structure()},
-    )
     msg = (
-        f"Write an implementation plan for the brief below for the repository at {REPO_IN_CONTAINER}. "
-        f"Write the plan only to {plan_path}. List any assumptions explicitly. "
+        f"Write an implementation plan for the brief below for the repository in the current directory. "
+        "List any assumptions explicitly. "
         "First read AGENTS.md, then docs/knowledge/, docs/decisions/ and docs/features/ in the "
         "repository, and follow them. The plan must include updating "
-        f"docs/features/{brief.stem}.md.\n\n"
+        f"docs/features/{brief.stem}.md. You cannot change files: reply with the plan itself.\n\n"
         + (
             "Work in flight: these open pull requests are NOT on main yet, so you cannot see their code. "
             "Do not reuse the names, IDs, numbers or new files they introduce; where your change touches "
@@ -295,21 +351,30 @@ def cmd_plan(args: argparse.Namespace) -> None:
         )
         + record["brief_text"]
     )
-    record["plan_stage"] = run_stage("plan", planner, repo, run_dir, msg, PLAN_BUDGET_USD)
+    stage = run_stage("plan", PLAN_MODEL, repo, run_dir, msg, PLAN_BUDGET_USD, system=PLAN_PROMPT)
+    reply = stage.pop("reply")
+    # The plan is the planner's reply. Drop any preamble before the first section heading.
+    start = reply.find("## 1.")
+    plan_text = (reply[start:] if start >= 0 else reply).strip()
+    if plan_text and not stage["stopped"]:
+        (run_dir / "PLAN.md").write_text(plan_text + "\n")
+    record["plan_stage"] = stage
 
     # Enforcement check: the planning stage must not have changed the repo.
     changed = git(repo, "status", "--porcelain")
     record["plan_stage"]["repo_changed"] = bool(changed)
     if changed:
         record["status"] = "failed_plan_changed_repo"
+    elif record["plan_stage"]["seat_limit_hit"]:
+        record["status"] = "seat_limit"
     elif record["plan_stage"]["over_budget"]:
         record["status"] = "over_budget"
     elif record["plan_stage"]["stopped"]:
         record["status"] = "plan_error"
     else:
         record["status"] = "awaiting_approval"
-    plan_file = run_dir / "PLAN.md"
-    plan_text = plan_file.read_text() if plan_file.exists() else ""
+    if record["status"] == "awaiting_approval" and not plan_text:
+        record["status"] = "plan_error"
     record["plan_review"] = plan_review(record, plan_text)
     save_record(run_dir, record)
 
@@ -416,7 +481,7 @@ def cmd_build(args: argparse.Namespace) -> None:
     sha = __import__("hashlib").sha256(plan.encode()).hexdigest()
     if sha != record["approval"]["plan_sha256"]:
         sys.exit("Refusing to build: PLAN.md changed after approval.")
-    record["build_factory_commit"] = ensure_current(HERE, "The factory repo")
+    record["build_factory_commit"] = factory_commit()
     repo = Path(record["repo"])
     # main may have moved (another founder merged). Build from the planned commit anyway;
     # GitHub's up-to-date rule and CI then test this change combined with the new main.
@@ -441,18 +506,18 @@ def cmd_build(args: argparse.Namespace) -> None:
         return
 
     # Stage 2: the builder writes the code until those tests pass. It may not change tests/.
-    builder = Agent(llm=make_llm(BUILD_MODEL, "builder"), tools=get_default_tools(enable_browser=False))
     msg = (
         "Implement the APPROVED plan below in this repository. Follow it; do not expand scope. "
         "A separate tester has already written and committed the tests for this brief: "
         f"{', '.join(record['tests']['files'])}. Make them pass, and keep all other tests passing. "
         "Do NOT edit, add or delete anything under tests/. If you believe a test is wrong, leave it "
         "unchanged and explain which test and why in your final message. "
-        "Python tools may need installing in this container (e.g. `pip install uv` then `uv run pytest -q`). "
+        "Run the tests with `uv run pytest -q` (only `uv run ...` commands are allowed). "
         "Follow AGENTS.md. Do not commit, push, or create files outside the repository.\n\n"
         f"## Brief\n{record['brief_text']}\n\n## Approved plan\n{plan}"
     )
-    record["build_stage"] = run_stage("build", builder, repo, run_dir, msg, BUILD_BUDGET_USD)
+    record["build_stage"] = run_stage("build", BUILD_MODEL, repo, run_dir, msg, BUILD_BUDGET_USD)
+    record["build_stage"]["reply"] = record["build_stage"]["reply"][-2000:]
 
     # Host-side verification and commit: the agents never commit.
     record["builder_changed_tests"] = changed_paths(repo, record["tests"]["commit"], "tests/")
@@ -466,8 +531,9 @@ def cmd_build(args: argparse.Namespace) -> None:
     if record["builder_changed_tests"]:
         record["status"] = "builder_changed_tests"
         keep_partial_work(repo, record)
-    elif record["build_stage"]["over_budget"] or record["build_stage"]["stopped"]:
-        record["status"] = "over_budget" if record["build_stage"]["over_budget"] else "build_error"
+    elif record["build_stage"]["stopped"]:
+        b = record["build_stage"]
+        record["status"] = "seat_limit" if b["seat_limit_hit"] else "over_budget" if b["over_budget"] else "build_error"
         keep_partial_work(repo, record)
     elif test.returncode == 0 and record["changed_files"]:
         git(repo, "add", "-A")
@@ -487,14 +553,6 @@ def cmd_build(args: argparse.Namespace) -> None:
     git(repo, "checkout", "-q", "main")
     save_record(run_dir, record)
     print(json.dumps({k: record.get(k) for k in ("status", "branch", "pr_url", "host_tests", "build_stage")}, indent=2))
-
-
-ONLY_TESTS_HOOK = """import json, sys
-inp = json.load(sys.stdin).get("tool_input") or {}
-if inp.get("command") != "view" and not str(inp.get("path", "")).startswith("/workspace/repo/tests/"):
-    print("Blocked: the tester may only change files under tests/.", file=sys.stderr)
-    sys.exit(2)
-"""
 
 
 def changed_paths(repo: Path, since: str, prefix: str, inside: bool = True) -> list[str]:
@@ -536,11 +594,6 @@ def coverage_percent(repo: Path) -> float | None:
 
 def run_tester(repo: Path, run_dir: Path, record: dict, plan: str) -> bool:
     """Tester stage. Returns True when the tests are committed and the builder may start."""
-    (run_dir / "hooks").mkdir(exist_ok=True)
-    (run_dir / "hooks" / "only_tests.py").write_text(ONLY_TESTS_HOOK)
-    hooks = HookConfig.model_validate({"pre_tool_use": [{"matcher": "file_editor", "hooks": [
-        {"command": f"python3 {RUN_IN_CONTAINER}/hooks/only_tests.py"}]}]})
-    tester = Agent(llm=make_llm(TEST_MODEL, "tester"), tools=get_default_tools(enable_browser=False))
     msg = (
         "You are the TESTER. Write the automated tests for the brief below BEFORE any code exists. "
         "A separate builder will write the code afterwards and is not allowed to change your tests. "
@@ -557,17 +610,19 @@ def run_tester(repo: Path, run_dir: Path, record: dict, plan: str) -> bool:
         "- Follow AGENTS.md and tests/helpers.py. Import the new rule's module only if the plan names it.\n"
         "- Run your tests: tests that need the new code are expected to FAIL now; that is correct. "
         "Fix only errors in the tests themselves. Do not write the feature code.\n"
-        "Python tools may need installing (e.g. `pip install uv` then `uv run pytest -q`). "
+        "Run tests with `uv run pytest -q <file>` (the only command allowed). "
         "Do not commit or push. Finish with the list of test names and the AC each covers.\n\n"
         f"## Brief\n{record['brief_text']}\n\n## Approved plan (for names and file paths)\n{plan}"
     )
-    stage = run_stage("test", tester, repo, run_dir, msg, TEST_BUDGET_USD, hook_config=hooks)
+    stage = run_stage("test", TEST_MODEL, repo, run_dir, msg, TEST_BUDGET_USD)
+    stage["reply"] = stage["reply"][-2000:]
     record["test_stage"] = stage
     outside = changed_paths(repo, "HEAD", "tests/", inside=False)
     files = [p for p in changed_paths(repo, "HEAD", "tests/") if p.endswith(".py")]
     record["tests"] = {"files": files, "changed_outside_tests": outside}
-    if stage["over_budget"] or stage["stopped"]:
-        record["status"] = "over_budget" if stage["over_budget"] else "test_error"
+    if stage["stopped"]:
+        record["status"] = ("seat_limit" if stage["seat_limit_hit"] else
+                            "over_budget" if stage["over_budget"] else "test_error")
         return False
     if outside:
         record["status"] = "tester_out_of_scope"
@@ -606,7 +661,7 @@ def run_tester(repo: Path, run_dir: Path, record: dict, plan: str) -> bool:
     note = " (the test file cannot import the new code yet, so all fail)" if t["import_error_before_code"] else ""
     print(f"Tester: {t['count']} test functions in {', '.join(files)}; {len(t['failed_before_code'])} fail before code"
           f"{note}, {len(t['passed_before_code'])} already pass; AC without test: "
-          f"{', '.join(t['criteria_without_test']) or 'none'}. Cost ${stage['cost_usd']}.")
+          f"{', '.join(t['criteria_without_test']) or 'none'}. Seat usage (API-equivalent) ${stage['cost_usd']}.")
     save_record(run_dir, record)
     return True
 
@@ -621,13 +676,20 @@ def keep_partial_work(repo: Path, record: dict) -> None:
         record["partial_commit"] = git(repo, "rev-parse", "HEAD")
 
 
+def seat_text(stage: dict) -> str:
+    u = (stage or {}).get("seat_usage")
+    if not u or u["first"].get("five_hour") is None:
+        return "n/a"
+    return f"{u['first']['five_hour']:.0%} → {u['last']['five_hour']:.0%}"
+
+
 def open_pr(repo: Path, record: dict, plan: str) -> None:
     """Host-side: push the branch and open a PR. Uses the gh-factory login, never the agent."""
     git(repo, "push", "-q", "-u", "origin", record["branch"])
     p, b = record["plan_stage"], record["build_stage"]
     t_stage, t = record.get("test_stage", {}), record.get("tests", {})
     body = (
-        f"Built by the factory from `{record['brief']}`.\n\n"
+        f"Built by the factory (Claude Code on a Team seat) from `{record['brief']}`.\n\n"
         "| | |\n|---|---|\n"
         f"| Factory run | `{record['run_id']}` |\n"
         f"| Factory commit | `{record['factory_commit'][:7]}` |\n"
@@ -638,7 +700,9 @@ def open_pr(repo: Path, record: dict, plan: str) -> None:
         f"| Planned on | `{record['start_commit'][:7]}`"
         f"{' (main has moved since: update the branch and let CI re-test)' if record.get('main_moved_since_plan') else ''} |\n"
         f"| Models | plan `{record['models']['plan']}`, test `{record['models'].get('test', '-')}`, build `{record['models']['build']}` |\n"
-        f"| Cost | plan ${p['cost_usd']}, tests ${t_stage.get('cost_usd', '-')}, build ${b['cost_usd']} |\n"
+        f"| Seat usage (API-equivalent estimate, not billed) | plan ${p['cost_usd']}, tests ${t_stage.get('cost_usd', '-')}, build ${b['cost_usd']} |\n"
+        f"| Seat usage, 5-hour window (first → last seen) | {seat_text(p)}; {seat_text(t_stage)}; {seat_text(b)} |\n"
+        f"| Actions denied by the tool limits | plan {len(p.get('permission_denials', []))}, tests {len(t_stage.get('permission_denials', []))}, build {len(b.get('permission_denials', []))} |\n"
         f"| Tests written first | {t.get('count', '-')} test functions ({t.get('cases_after_build', '-')} cases) in commit `{t.get('commit', '')[:7]}`; "
         f"{len(t.get('failed_before_code', []))} failed before the code existed, "
         f"{len(t.get('passed_before_code', []))} already passed |\n"
@@ -668,10 +732,11 @@ def main() -> None:
     a = sub.add_parser("plan"); a.add_argument("--brief", required=True); a.add_argument("--repo", required=True)
     a.add_argument("--parallel", action="store_true",
                    help="plan even though you have an open factory code PR (only for independent features)")
+    sub.add_parser("smoke", help="check the seat login in Docker and the tester's write limit (~1 min)")
     a = sub.add_parser("approve"); a.add_argument("--run", required=True)
     a = sub.add_parser("build"); a.add_argument("--run", required=True)
     args = p.parse_args()
-    {"plan": cmd_plan, "approve": cmd_approve, "build": cmd_build}[args.cmd](args)
+    {"smoke": cmd_smoke, "plan": cmd_plan, "approve": cmd_approve, "build": cmd_build}[args.cmd](args)
 
 
 if __name__ == "__main__":
