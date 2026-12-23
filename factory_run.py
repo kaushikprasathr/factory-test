@@ -51,14 +51,15 @@ STAGE_TIMEOUT_S = 30 * 60
 REPO_IN_CONTAINER = "/workspace/repo"
 PLAN_PROMPT = (HERE / "prompts" / "plan.md").read_text()
 
-# What each agent may do. Claude Code enforces these (dontAsk mode denies anything not allowed);
-# the host re-checks the result afterwards, as before.
 # Given to the tester in both the build and the fix round.
 BEHAVIOUR_ONLY = (
     "Test only what the app does. Never test how files are written: no tests that read source code or check "
     "formatting, blank lines, comments, or that a file is unchanged. If a finding or requirement is only about "
     "that (for example a stray edit or a missing document), write no test for it and say so."
 )
+
+# What each agent may do. Claude Code enforces these (dontAsk mode denies anything not allowed);
+# the host re-checks the result afterwards, as before.
 STAGE_TOOLS = {
     # Planner: read only. The repo is also mounted read-only; the plan comes back as its reply.
     "plan": {"tools": "Read,Grep,Glob", "allow": ["Read", "Grep", "Glob"], "deny": [], "repo_ro": True},
