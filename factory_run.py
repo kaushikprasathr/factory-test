@@ -35,7 +35,7 @@ HERE = Path(__file__).resolve().parent
 RUNS = HERE / "runs"
 # Factory GitHub identity lives in its own gh config dir, separate from other accounts.
 GH_CONFIG_DIR = Path(os.environ.get("FACTORY_GH_CONFIG_DIR", Path.home() / ".config" / "gh-factory"))
-IMAGE = "factory-claude:2.1.353"  # built from ./Dockerfile; Claude Code version pinned
+IMAGE = "factory-claude:2.1.353-opengrep2.2.0"  # built from ./Dockerfile; both versions pinned
 # One model per stage: stronger model plans, cheaper model codes.
 PLAN_MODEL = "claude-opus-5-5"
 BUILD_MODEL = "claude-sonnet-5-6"
@@ -818,7 +818,7 @@ def security_check(repo: Path) -> dict | None:
 CHECKS = {
     "code_check": ("Code check (ruff)", "uv run ruff check .", code_check),
     "type_check": ("Type check (mypy)", "uv run mypy", type_check),
-    "security_check": ("Security check (semgrep)", "uv run python scripts/security_check.py", security_check),
+    "security_check": ("Security check", "uv run python scripts/security_check.py", security_check),
 }
 
 
