@@ -34,9 +34,9 @@ Lean AI software factory (test). It turns a reviewed brief into a reviewed PR on
 
 ## Setup (each developer)
 1. Install and start Docker Desktop. Install `uv`, `gh` and Claude Code.
-2. Build the agents' image once (Claude Code 2.1.353, Python, uv):
+2. Build the agents' image once (Claude Code 2.1.353, Python, uv, and Opengrep 2.2.0 for the product's security check). It downloads about 170 MB for Opengrep. Do it again whenever the version in the image name changes:
    ```
-   docker build --platform linux/arm64 -t factory-claude:2.1.353 .
+   docker build --platform linux/arm64 -t factory-claude:2.1.353-opengrep2.2.0 .
    ```
 3. Create a seat token with **your own** Team seat:
    ```
