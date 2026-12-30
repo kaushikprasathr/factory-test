@@ -76,6 +76,35 @@ Lean AI software factory (test). It turns a reviewed brief into a reviewed PR on
 - **No GitHub token for agents:** the agents never get the GitHub token. The host does all Git and GitHub work.
 - **Run records:** stored in `runs/<id>/` (gitignored), with every agent action in `<stage>-events.jsonl`. They will move to Supabase.
 
+## Settings for a product repo
+A product repo can describe itself in a `factory.toml` at its root: where its tests are and which commands check it. **Without the file,** the factory assumes one Python app with its tests in `tests/`, and uses Ruff, mypy and `scripts/security_check.py` if the repo has them.
+
+```toml
+tests = ["backend/tests/**"]          # only the tester may change these
+protected = [".github/**"]            # no agent may change these (factory.toml always counts)
+builder_commands = ["uv run"]         # what the builder's commands may start with
+
+[[suites]]                            # one per set of tests
+name = "backend"
+runner = "pytest"                     # the only runner so far
+command = "uv run --directory backend pytest -q"
+folder = "backend"                    # where the command works; file paths are passed relative to it
+coverage = "app"                      # optional: the package to measure
+
+[[checks]]                            # run after the builder and the fixer
+key = "code_check"                    # a failure stops the run as "code_check_failed"
+label = "Code check (ruff)"
+command = "uv run --directory backend ruff check"
+folder = "backend"
+on_test_files = true                  # the tester also runs it, on the .py test files it changed
+advice = "fix what it finds, don't silence it"   # optional: told to the agents
+cannot_run = [2]                      # optional: exit codes that mean "the check could not run"
+```
+
+- **All commands run from the repo root, one at a time, without a shell.** Use the tool's own option for a folder (`uv run --directory backend`), not `cd`.
+- **Your computer runs these commands,** so the file is read from reviewed code on `main`, never from a pull request. A change to it counts only after a founder merges it.
+- **A mistake in the file stops the run** before any agent starts.
+
 ## Limits and usage
 - **Per-stage limits:**
   - Planning `FACTORY_PLAN_BUDGET_USD` (default `2.00`); tests `FACTORY_TEST_BUDGET_USD` (default `1.00`); building `FACTORY_BUILD_BUDGET_USD` (default `1.00`). `FACTORY_BUDGET_USD` sets all three.
@@ -100,13 +129,14 @@ After `plan`, and again at `approve`, the factory prints a review:
 
 | Check | If it fails |
 |---|---|
-| The tester changed only files under `tests/` (Claude Code refuses other writes; the host re-checks) | `tester_out_of_scope`, no build |
+| The tester changed only test files (`tests/`, or the folders in `factory.toml`) (Claude Code refuses other writes; the host re-checks) | `tester_out_of_scope`, no build |
 | The tester wrote at least one test file | `no_tests_written`, no build |
 | New tests run before the code exists: which fail (expected for new behaviour) and which already pass (fine for "is allowed" cases, suspicious otherwise) | Recorded, shown in the PR |
 | Every `AC-n` has a `test_acN_…` test | Recorded, shown in the PR (a human decides) |
-| The builder left `tests/` unchanged | `builder_changed_tests`, no PR |
+| The builder left the tests unchanged | `builder_changed_tests`, no PR |
+| The builder left protected files unchanged (`factory.toml`, and any the product lists) | `changed_protected_files`, no PR |
 
-Coverage of `app/` is recorded when the product repo has `pytest-cov`.
+Coverage is recorded when the product repo has `pytest-cov`.
 
 ## History
 Until Dec 20, 2026 the agents ran on the OpenHands SDK with an API key. See `docs/HOW-WE-GOT-HERE.md`.

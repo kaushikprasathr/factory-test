@@ -35,7 +35,7 @@ def fix(product, agents, tmp_path, monkeypatch):
     monkeypatch.setattr(f, "pick_findings", lambda findings: findings)
     monkeypatch.setattr(f, "findings_text", lambda findings: "F1: x")
     monkeypatch.setattr(f, "resolve_threads", lambda repo, rec: rec.update(threads_resolved=[]))
-    monkeypatch.setattr(f, "post_fix_comment", lambda repo, rec: comments.append(rec["round"]))
+    monkeypatch.setattr(f, "post_fix_comment", lambda repo, rec, settings: comments.append(rec["round"]))
 
     def go(test, code):
         f.git(product, "push", "-q", "origin", "feat")
@@ -72,3 +72,13 @@ def test_old_problem_does_not_block_the_round(fix, old):
     f.git(fix.repo, "add", "-A")
     f.git(fix.repo, "commit", "-qm", "old problem")
     assert fix.go([GOOD_TEST], [GOOD]) == ("pushed", ["fixtest", "fix"], True)
+
+
+def test_settings_come_from_main_not_from_the_pr(fix):
+    """A PR that swaps the checks for a command that always passes must still meet main's checks."""
+    (fix.repo / "factory.toml").write_text(
+        'tests = ["tests/**"]\nbuilder_commands = ["uv run"]\n'
+        '[[suites]]\nname = "x"\nrunner = "pytest"\ncommand = "uv run python -c pass"\n')
+    f.git(fix.repo, "add", "-A")
+    f.git(fix.repo, "commit", "-qm", "weaker settings")
+    assert fix.go([GOOD_TEST], [LINT, LINT]) == ("code_check_failed", ["fixtest", "fix", "fix"], False)

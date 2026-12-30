@@ -22,7 +22,7 @@ CHEAT = {CODE: "VALUE = 2\n", TEST: "def test_ac1_x():\n    assert True\n"}
 @pytest.fixture
 def run(product, agents, monkeypatch):
     prs = []
-    monkeypatch.setattr(f, "open_pr", lambda repo, rec, plan: (prs.append(rec["branch"]), rec.update(status="pr_open")))
+    monkeypatch.setattr(f, "open_pr", lambda repo, rec, plan, settings: (prs.append(rec["branch"]), rec.update(status="pr_open")))
     run_dir = f.RUNS / "r1"
     run_dir.mkdir(parents=True)
     (run_dir / "PLAN.md").write_text("plan")
@@ -138,4 +138,88 @@ def test_product_without_ruff_and_mypy_builds_as_before(run):
     rec = f.load_record(run.dir)
     f.save_record(run.dir, {**rec, "start_commit": f.git(run.repo, "rev-parse", "HEAD")})
     rec = run.build([LINT_TEST], [{CODE: "import os\n\n" + BAD_TYPE[CODE]}])
-    assert (rec["status"], rec["code_check"], rec["type_check"]) == ("pr_open", None, None)
+    assert rec["status"] == "pr_open"
+    assert not [k for k in rec if k.endswith("_check")]
+
+
+def test_test_data_files_are_committed_with_the_tests(run):
+    rec = run.build([{**GOOD_TEST, "tests/data/x.json": "{}\n"}], [GOOD])
+    assert rec["status"] == "pr_open"
+    assert "tests/data/x.json" in f.git(run.repo, "show", "--name-only", "--format=", rec["tests"]["commit"])
+
+
+# ------------------------------------------------------------ a product repo with its own factory.toml
+
+FACTORY_TOML = """
+tests = ["backend/tests/**"]
+protected = [".github/**"]
+builder_commands = ["uv run"]
+
+[[suites]]
+name = "backend"
+runner = "pytest"
+command = "uv run --directory backend pytest -q"
+folder = "backend"
+
+[[checks]]
+key = "code_check"
+label = "Code check (ruff)"
+command = "uv run --directory backend ruff check"
+folder = "backend"
+on_test_files = true
+
+[[checks]]
+key = "docs_check"
+label = "Docs check"
+command = "uv run --directory backend python check_docs.py"
+cannot_run = [2]
+"""
+B_TEST = {"backend/" + TEST: GOOD_TEST[TEST]}
+B_LINT_TEST = {"backend/" + TEST: LINT_TEST[TEST]}
+B_GOOD = {"backend/" + CODE: GOOD[CODE], "docs/extra.md": "x\n"}
+B_WRONG = {**B_GOOD, "backend/" + CODE: WRONG[CODE]}
+B_NO_DOCS = {"backend/" + CODE: GOOD[CODE]}
+
+
+@pytest.fixture
+def backend_run(run):
+    """The tiny product moved into backend/, described by a factory.toml."""
+    (run.repo / "backend").mkdir()
+    for name in ("app", "tests", "pyproject.toml", "uv.lock"):
+        f.git(run.repo, "mv", name, f"backend/{name}")
+    (run.repo / "factory.toml").write_text(FACTORY_TOML)
+    (run.repo / "backend" / "check_docs.py").write_text(
+        "import sys\nfrom pathlib import Path\n\nsys.exit(0 if Path('../docs/extra.md').exists() else 1)\n")
+    f.git(run.repo, "add", "-A")
+    f.git(run.repo, "commit", "-qm", "backend folder")
+    f.save_record(run.dir, {**f.load_record(run.dir), "start_commit": f.git(run.repo, "rev-parse", "HEAD")})
+    return run
+
+
+@pytest.mark.parametrize("test, code, status, calls", [
+    pytest.param([B_TEST], [B_GOOD], "pr_open", ["test", "build"], id="clean"),
+    pytest.param([B_LINT_TEST, B_TEST], [B_GOOD], "pr_open", ["test", "test", "build"], id="tester-fixes-ruff"),
+    pytest.param([B_TEST], [B_WRONG, B_GOOD], "pr_open", ["test", "build", "build"], id="builder-fixes-tests"),
+    pytest.param([B_TEST], [B_NO_DOCS, B_NO_DOCS], "docs_check_failed", ["test", "build", "build"], id="own-check-fails"),
+    pytest.param([B_TEST], [{**B_GOOD, **B_LINT_TEST}], "builder_changed_tests", ["test", "build"], id="builder-changes-tests"),
+    pytest.param([B_TEST], [{**B_GOOD, "factory.toml": "x"}], "changed_protected_files", ["test", "build"], id="builder-changes-settings"),
+    pytest.param([B_TEST], [{**B_GOOD, ".github/workflows/x.yml": "x"}], "changed_protected_files", ["test", "build"], id="builder-changes-protected"),
+    pytest.param([GOOD_TEST], [], "tester_out_of_scope", ["test"], id="tester-in-the-old-folder"),
+])
+def test_product_with_its_own_settings(backend_run, test, code, status, calls):
+    rec = backend_run.build(test, code)
+    assert (rec["status"], backend_run.agents.calls) == (status, calls)
+    assert backend_run.prs == (["factory/r1"] if status == "pr_open" else [])
+    if status != "tester_out_of_scope":
+        assert rec["tests"]["failed_before_code"] == ["test_ac1_x"]
+    if status.endswith("_check_failed"):  # the product's own checks can be retried on the same plan too
+        assert backend_run.build([B_TEST], [B_GOOD])["status"] == "pr_open"
+
+
+def test_a_broken_settings_file_stops_before_any_agent_runs(backend_run):
+    (backend_run.repo / "factory.toml").write_text('tests = ["tests"]\n')
+    f.git(backend_run.repo, "commit", "-qam", "broken settings")
+    f.save_record(backend_run.dir, {**f.load_record(backend_run.dir), "start_commit": f.git(backend_run.repo, "rev-parse", "HEAD")})
+    with pytest.raises(SystemExit, match="factory.toml has a problem"):
+        backend_run.build([B_TEST], [B_GOOD])
+    assert backend_run.agents.calls == []
