@@ -1,0 +1,3 @@
+# Only these files are needed to build the image. Everything else, .env included, stays out.
+*
+!docker

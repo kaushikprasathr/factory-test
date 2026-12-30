@@ -1,0 +1,6 @@
+#!/bin/sh
+# Empties the test database: drops it and creates it again, owned by the ordinary user "app".
+set -e
+dropdb -h /tmp -U factory_admin --if-exists --force app_test 2>/dev/null
+createdb -h /tmp -U factory_admin -O app app_test
+echo "The test database is empty."

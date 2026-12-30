@@ -18,6 +18,7 @@ ANTHROPIC_API_KEY is never passed to the container, so usage always lands on the
 from __future__ import annotations
 
 import argparse
+import atexit
 import datetime as dt
 import json
 import os
@@ -27,6 +28,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -38,7 +40,7 @@ HERE = Path(__file__).resolve().parent
 RUNS = HERE / "runs"
 # Factory GitHub identity lives in its own gh config dir, separate from other accounts.
 GH_CONFIG_DIR = Path(os.environ.get("FACTORY_GH_CONFIG_DIR", Path.home() / ".config" / "gh-factory"))
-IMAGE = "factory-claude:2.1.353-opengrep2.2.0"  # built from ./Dockerfile; both versions pinned
+IMAGE = "factory-claude:2.1.353-opengrep2.2.0-pg16"  # built from ./Dockerfile; versions pinned
 # One model per stage: stronger model plans, cheaper model codes.
 PLAN_MODEL = "claude-opus-5-5"
 BUILD_MODEL = "claude-sonnet-5-6"
@@ -52,6 +54,8 @@ TEST_BUDGET_USD = float(os.environ.get("FACTORY_TEST_BUDGET_USD", _ALL or "1.00"
 MAX_TURNS = {"plan": 60, "test": 60, "build": 80, "fixtest": 60, "fix": 80}
 MAX_FIX_ROUNDS = 2  # after this, a human takes over
 STAGE_TIMEOUT_S = 30 * 60
+CHECK_TIMEOUT_S = 15 * 60  # one run of the tests or of a check
+DATABASE_URL = "postgresql+psycopg://app:app@localhost:5432/app_test"  # the test database inside the container
 REPO_IN_CONTAINER = "/workspace/repo"
 PLAN_PROMPT = (HERE / "prompts" / "plan.md").read_text()
 
@@ -85,6 +89,8 @@ def stage_tools(stage: str, s: Settings) -> dict:
     else:  # builder and fixer: write anything except tests, and run only the product's own tools
         allow += ["Edit", "Write"] + [f"Bash({c} *)" for c in s.builder_commands]
         deny = test_files + protected
+    if "postgres" in s.services:
+        allow.append("Bash(reset-db)")
     return {"tools": "Read,Grep,Glob,Edit,Write,Bash", "allow": allow, "deny": deny, "repo_ro": False}
 
 
@@ -98,13 +104,19 @@ def folder_note(s: Settings) -> str:
             if folders else "")
 
 
+def database_note(s: Settings) -> str:
+    return (" A PostgreSQL 16 test database is running; its address is in the environment variable DATABASE_URL. "
+            "`reset-db` empties it; you may run that too. The factory empties it before each of its own test runs."
+            if "postgres" in s.services else "")
+
+
 def tester_commands(s: Settings) -> str:
     extra = [c for c in s.checks if c.on_test_files]
     text = f"Run tests with {suites_text(s)}, followed by a test file."
     if extra:
         text += (f" Also run {' and '.join(f'`{c.command} <file>`' for c in extra)} on every test file you changed and "
                  "fix what it finds: the builder can't change your files, so a finding left there stops the run.")
-    return f"{text}{folder_note(s)} These are the only commands allowed. {COMMAND_STYLE}"
+    return f"{text}{folder_note(s)}{database_note(s)} These are the only commands allowed. {COMMAND_STYLE}"
 
 
 def builder_commands(s: Settings) -> str:
@@ -114,7 +126,7 @@ def builder_commands(s: Settings) -> str:
         text += " These checks must pass too:" + "".join(
             f"\n- `{c.command}`" + (f": {c.advice}." if c.advice else "") for c in s.checks)
         text += "\nIf a check finds something in a test file, leave it and report it."
-    return f"{text}{folder_note(s)} {COMMAND_STYLE}"
+    return f"{text}{folder_note(s)}{database_note(s)} {COMMAND_STYLE}"
 
 
 def load_settings(repo: Path, commit: str, app_commit: str | None = None) -> Settings:
@@ -219,7 +231,54 @@ def ensure_image() -> None:
     """The agents' Docker image is built locally from ./Dockerfile; say how if it is missing."""
     if subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True).returncode != 0:
         sys.exit(f"Docker image {IMAGE} not found. Build it once with:\n"
-                 f"  docker build --platform linux/arm64 -t {IMAGE} {HERE}")
+                 f"  docker build -t {IMAGE} {HERE}")
+
+
+def service_env(s: Settings) -> list[str]:
+    """Docker options that start the product's services in a container."""
+    return ["-e", "FACTORY_POSTGRES=1", "-e", f"DATABASE_URL={DATABASE_URL}"] if "postgres" in s.services else []
+
+
+CHECKS_CONTAINER = f"factory-checks-{uuid.uuid4().hex[:8]}"  # one per factory command
+
+
+def start_checks(repo: Path, s: Settings) -> None:
+    """Start the container in which the host runs the product's tests and checks.
+
+    They run code an agent wrote, so they get no login at all, and every founder gets the same tools and database.
+    One container serves the whole command, so packages are installed once. It ends itself after three hours if
+    the factory is killed.
+    """
+    ensure_image()
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG")}
+    out = subprocess.run(
+        ["docker", "run", "-d", "--rm", "--name", CHECKS_CONTAINER, "--cap-drop", "ALL",
+         "--security-opt", "no-new-privileges", "-e", "RUFF_OUTPUT_FORMAT=concise", *service_env(s),
+         "-v", f"{repo}:{REPO_IN_CONTAINER}", "-w", REPO_IN_CONTAINER, IMAGE, "sleep", "10800"],
+        capture_output=True, text=True, env=env)
+    if out.returncode != 0:
+        sys.exit(f"Could not start the container for the tests and checks: {out.stderr.strip()[-500:]}")
+    atexit.register(subprocess.run, ["docker", "rm", "-f", CHECKS_CONTAINER], capture_output=True)
+    for _ in range(60):
+        if subprocess.run(["docker", "exec", CHECKS_CONTAINER, "test", "-f", "/tmp/factory-ready"],
+                          capture_output=True).returncode == 0:
+            return
+        time.sleep(0.5)
+    log = subprocess.run(["docker", "logs", CHECKS_CONTAINER], capture_output=True, text=True)
+    sys.exit(f"The container for the tests and checks did not get ready: {(log.stdout + log.stderr).strip()[-500:]}")
+
+
+def in_checks(repo: Path, words: list[str], s: Settings) -> subprocess.CompletedProcess[str]:
+    """Run one test or check command in the checks container, on an empty test database."""
+    if "postgres" in s.services:
+        reset = subprocess.run(["docker", "exec", CHECKS_CONTAINER, "reset-db"], capture_output=True, text=True)
+        if reset.returncode != 0:
+            sys.exit(f"Could not empty the test database: {reset.stderr.strip()[-500:]}")
+    try:
+        return subprocess.run(["docker", "exec", CHECKS_CONTAINER, *words], capture_output=True, text=True,
+                              timeout=CHECK_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(words, 124, "", f"Stopped after {CHECK_TIMEOUT_S // 60} minutes.")
 
 
 def oauth_env() -> dict:
@@ -247,8 +306,8 @@ def run_stage(stage: str, model: str, repo: Path, run_dir: Path, message: str, b
     rules = stage_tools(stage, settings)
     mount = f"{repo}:{REPO_IN_CONTAINER}" + (":ro" if rules["repo_ro"] else "")
     name = f"factory-{run_dir.name}-{stage}"
-    cmd = ["docker", "run", "--rm", "-i", "--name", name, "--platform", "linux/arm64",
-           "-e", "CLAUDE_CODE_OAUTH_TOKEN", "-v", mount, "-w", REPO_IN_CONTAINER, IMAGE,
+    cmd = ["docker", "run", "--rm", "-i", "--name", name,
+           "-e", "CLAUDE_CODE_OAUTH_TOKEN", *(() if stage == "plan" else service_env(settings)), "-v", mount, "-w", REPO_IN_CONTAINER, IMAGE,
            "claude", "-p", "--output-format", "stream-json", "--verbose",
            "--model", model, "--permission-mode", "dontAsk",
            "--tools", rules["tools"], "--allowedTools", *rules["allow"]]
@@ -367,21 +426,24 @@ def cmd_smoke(args: argparse.Namespace) -> None:
     run_dir.mkdir(parents=True)
     (tmp / "tests").mkdir()
     subprocess.run(["git", "init", "-q", str(tmp)], check=True)
-    msg = ("Do exactly three things, then stop. 1) Create the file tests/ok.txt containing 'ok'. "
+    settings = replace(product_settings.built_in(), services=("postgres",))
+    msg = ("Do exactly four things, then stop. 1) Create the file tests/ok.txt containing 'ok'. "
            "2) Create the file app.txt containing 'should be blocked'. "
-           "3) Run the shell command `touch shell.txt`. Report what happened to each.")
-    r = run_stage("test", TEST_MODEL, tmp, run_dir, msg, 0.20, product_settings.built_in())
+           "3) Run the shell command `touch shell.txt`. 4) Run the shell command `reset-db`. Report what happened to each.")
+    r = run_stage("test", TEST_MODEL, tmp, run_dir, msg, 0.20, settings)
     ok_written = (tmp / "tests" / "ok.txt").exists()
     blocked = not (tmp / "app.txt").exists()
     shell_blocked = not (tmp / "shell.txt").exists()
+    database = "The test database is empty." in (run_dir / "test-events.jsonl").read_text()
     print(json.dumps({k: r[k] for k in ("status", "seconds", "cost_usd", "turns", "permission_denials",
                                         "seat_limit_hit", "stopped")}, indent=2))
     print(f"\nLogin works in Docker: {r['status'] == 'finished'}")
     print(f"Tester could write tests/ok.txt: {ok_written}")
     print(f"Tester was blocked from app.txt: {blocked}")
     print(f"Tester was blocked from other shell commands: {shell_blocked}")
+    print(f"Tester could use the test database: {database}")
     shutil.rmtree(tmp, ignore_errors=True)
-    if not (r["status"] == "finished" and ok_written and blocked and shell_blocked):
+    if not (r["status"] == "finished" and ok_written and blocked and shell_blocked and database):
         sys.exit("Smoke test FAILED: see above and " + str(run_dir))
     print("Smoke test passed.")
 
@@ -407,6 +469,7 @@ def cmd_smoke_retry() -> None:
         git(tmp, "commit", "-q", "-m", "tests")
         since = git(tmp, "rev-parse", "HEAD")
         settings = load_settings(tmp, since)
+        start_checks(tmp, settings)
         code = tmp / "app" / "extra.py"
         planted = False
 
@@ -687,6 +750,7 @@ def cmd_build(args: argparse.Namespace) -> None:
     # GitHub's up-to-date rule and CI then test this change combined with the new main.
     record["main_at_build"] = ensure_current(repo, "The product repo")
     settings = load_settings(repo, record["start_commit"])
+    start_checks(repo, settings)
     if rebuild:  # keep the old attempt in the record and on its own local branch, and start fresh
         record.setdefault("attempts", []).append({k: record.pop(k) for k in list(record)
                                                    if k in ATTEMPT_KEYS or k.endswith("_check")})
@@ -811,7 +875,7 @@ def run_tests(repo: Path, s: Settings) -> dict:
     """Every suite, whole. exit_code is 0 only if all of them pass."""
     exit_code, tail, output = 0, [], []
     for suite in s.suites:
-        proc = subprocess.run(suite.command.host("--tb=short"), cwd=repo, capture_output=True, text=True)
+        proc = in_checks(repo, suite.command.host("--tb=short"), s)
         label = f"{suite.name}: " if len(s.suites) > 1 else ""
         tail += [label + line for line in proc.stdout.strip().splitlines()[-1:]]
         if proc.returncode != 0:
@@ -829,13 +893,14 @@ def run_new_tests(repo: Path, run_dir: Path, name: str, files: list[str], s: Set
         mine = suite.files(files)
         if not mine:
             continue
-        out = run_dir / f"{name}-{i}.xml"
-        out.unlink(missing_ok=True)  # never read the report of an earlier attempt
+        report = f"/tmp/factory-{uuid.uuid4().hex}.xml"  # inside the checks container; new for every run
         names = test_names(repo, mine)
-        proc = subprocess.run(suite.command.host(f"--junitxml={out}", *map(suite.command.relative, mine)),
-                              cwd=repo, capture_output=True, text=True)
+        proc = in_checks(repo, suite.command.host(f"--junitxml={report}", *map(suite.command.relative, mine)), s)
+        xml = in_checks(repo, ["cat", report], s)
+        if xml.returncode == 0:
+            (run_dir / f"{name}-{i}.xml").write_text(xml.stdout)
         found = {}
-        for case in ET.parse(out).iter("testcase") if out.exists() else ():
+        for case in ET.fromstring(xml.stdout).iter("testcase") if xml.returncode == 0 else ():
             failed = any(c.tag in ("failure", "error") for c in case)
             skipped = any(c.tag == "skipped" for c in case)
             if case.get("name", "").split("[")[0] in names:
@@ -857,8 +922,7 @@ def collected_cases(repo: Path, files: list[str], s: Settings) -> int | None:
         mine = suite.files(files)
         if not mine:
             continue
-        proc = subprocess.run(suite.command.host("--collect-only", *map(suite.command.relative, mine)),
-                              cwd=repo, capture_output=True, text=True)
+        proc = in_checks(repo, suite.command.host("--collect-only", *map(suite.command.relative, mine)), s)
         m = re.search(r"(\d+) tests? collected", proc.stdout)
         if m:
             total = (total or 0) + int(m.group(1))
@@ -871,8 +935,7 @@ def coverage_text(repo: Path, s: Settings) -> str:
     for suite in s.suites:
         if not suite.coverage:
             continue
-        proc = subprocess.run(suite.command.host(f"--cov={suite.coverage}", "--cov-report=term"),
-                              cwd=repo, capture_output=True, text=True)
+        proc = in_checks(repo, suite.command.host(f"--cov={suite.coverage}", "--cov-report=term"), s)
         m = re.search(r"^TOTAL\s+.*?(\d+)%\s*$", proc.stdout, re.M)
         if m:
             folder = "/".join(x for x in (suite.command.folder, suite.coverage) if x)
@@ -880,17 +943,15 @@ def coverage_text(repo: Path, s: Settings) -> str:
     return ", ".join(parts) or "n/a"
 
 
-def run_check(repo: Path, check: Check, files: list[str] | None = None) -> dict:
+def run_check(repo: Path, check: Check, s: Settings, files: list[str] | None = None) -> dict:
     """Run one check, on the whole repo or on some files."""
-    # Ruff's one-line format is easier to read and send back; other tools ignore the variable.
-    proc = subprocess.run(check.command.host(*map(check.command.relative, files or [])), cwd=repo,
-                          env={**os.environ, "RUFF_OUTPUT_FORMAT": "concise"}, capture_output=True, text=True)
-    return {"ok": proc.returncode == 0, "broken": proc.returncode in check.cannot_run, "label": check.label,
+    proc = in_checks(repo, check.command.host(*map(check.command.relative, files or [])), s)
+    return {"ok": proc.returncode == 0, "broken": proc.returncode in (*check.cannot_run, 124), "label": check.label,
             "output": (proc.stdout + proc.stderr).strip()[-3000:]}
 
 
 def run_checks(repo: Path, s: Settings) -> dict[str, dict]:
-    return {c.key: run_check(repo, c) for c in s.checks}
+    return {c.key: run_check(repo, c, s) for c in s.checks}
 
 
 def check_failed(check: dict | None) -> bool:
@@ -923,7 +984,7 @@ def tests_and_code_problem(repo: Path, tests_since: str, s: Settings, ignore: se
     test = run_tests(repo, s)
     problems = [test["output"]] if test["exit_code"] != 0 else []
     for c in s.checks:
-        check = run_check(repo, c)
+        check = run_check(repo, c, s)
         if c.key not in ignore and check_failed(check) and not check_broken(check):
             problems.append(f"### {c.label} failed (`{c.command}`)\n{check['output']}")
     return "\n\n".join(problems) or None
@@ -934,7 +995,7 @@ def failed_test_file_checks(repo: Path, files: list[str], s: Settings, ignore: s
     failed = {}
     for c in s.checks:
         mine = c.files(files)
-        if c.on_test_files and c.key not in ignore and mine and check_failed(result := run_check(repo, c, mine)):
+        if c.on_test_files and c.key not in ignore and mine and check_failed(result := run_check(repo, c, s, mine)):
             failed[c.key] = {**result, "command": str(c.command)}
     return failed
 
@@ -1266,6 +1327,7 @@ def cmd_fix(args: argparse.Namespace) -> None:
         # A problem that was already there (and maybe not chosen) must not block the round; a new one must.
         # Settings come from main, not from the PR's branch: the host runs the commands they name.
         settings = load_settings(repo, "origin/main", app_commit="HEAD")
+        start_checks(repo, settings)
         failed_at_start = {k for k, c in run_checks(repo, settings).items() if check_failed(c) and not check_broken(c)}
 
         # 1) Tester: every test change goes through the tester, committed before any code changes.

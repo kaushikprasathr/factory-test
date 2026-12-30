@@ -11,4 +11,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - run: uv run pytest -q
+      - run: uv run pytest -q --ignore=tests/test_docker.py
+
+  # Builds the agents' image on an Intel/AMD machine and tests the real container.
+  # The founders' Macs cover Apple chips.
+  image:
+    runs-on: ubuntu-latest
+    env:
+      FACTORY_DOCKER_TESTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: docker build -t "$(uv run python -c 'import factory_run; print(factory_run.IMAGE)')" .
+      - run: uv run pytest -q tests/test_docker.py

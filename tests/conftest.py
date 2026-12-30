@@ -1,5 +1,6 @@
 """Fake agents and a tiny product repo, so whole factory runs can be tested without Docker, a seat or GitHub."""
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -31,6 +32,10 @@ def product(product_template, shared_venv, tmp_path, monkeypatch):
     monkeypatch.setattr(f, "RUNS", tmp_path / "runs")
     monkeypatch.setattr(f, "factory_commit", lambda: "test-factory")
     monkeypatch.setattr(f, "ensure_current", lambda repo, what: f.git(repo, "rev-parse", "HEAD"))
+    # The tests and checks run directly on this computer here; test_docker.py covers the real container.
+    monkeypatch.setenv("RUFF_OUTPUT_FORMAT", "concise")
+    monkeypatch.setattr(f, "start_checks", lambda repo, s: None)
+    monkeypatch.setattr(f, "in_checks", lambda repo, words, s: subprocess.run(words, cwd=repo, capture_output=True, text=True))
     repo = tmp_path / "repo"
     shutil.copytree(product_template, repo)
     return repo

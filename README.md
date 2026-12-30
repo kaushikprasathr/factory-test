@@ -34,9 +34,9 @@ Lean AI software factory (test). It turns a reviewed brief into a reviewed PR on
 
 ## Setup (each developer)
 1. Install and start Docker Desktop. Install `uv`, `gh` and Claude Code.
-2. Build the agents' image once (Claude Code 2.1.353, Python, uv, and Opengrep 2.2.0 for the product's security check). It downloads about 170 MB for Opengrep. Do it again whenever the version in the image name changes:
+2. Build the factory's image once (Claude Code 2.1.353, Python 3.12, uv, Opengrep 2.2.0 and PostgreSQL 16). It takes a few minutes and works on Apple and on Intel/AMD computers. Do it again whenever the version in the image name changes:
    ```
-   docker build --platform linux/arm64 -t factory-claude:2.1.353-opengrep2.2.0 .
+   docker build -t factory-claude:2.1.353-opengrep2.2.0-pg16 .
    ```
 3. Create a seat token with **your own** Team seat:
    ```
@@ -52,7 +52,7 @@ Lean AI software factory (test). It turns a reviewed brief into a reviewed PR on
    git config --local credential.https://github.com.helper ''
    git config --local --add credential.https://github.com.helper '!GH_CONFIG_DIR=$HOME/.config/gh-factory gh auth git-credential'
    ```
-6. Check everything with `uv run factory_run.py smoke` (about 1 minute). It checks that the seat login works in Docker, that the tester can write in `tests/`, and that it is blocked elsewhere.
+6. Check everything with `uv run factory_run.py smoke` (about 1 minute). It checks that the seat login works in Docker, that the tester can write in `tests/` and use the test database, and that it is blocked elsewhere.
    - `uv run factory_run.py smoke --retry` makes a real agent do one retry: the factory plants an unused import after the builder's first try and checks that the builder removes it. Run it after changing the retry or the agents' limits.
 
 ## Guarantees enforced by the script
@@ -73,6 +73,7 @@ Lean AI software factory (test). It turns a reviewed brief into a reviewed PR on
   Other founders' open PRs only produce a warning.
 - **Main moved:** if main moved since planning, the build still runs from the planned commit. GitHub then requires the PR to be updated, and CI re-tests the combined code.
 - **Two layers of tool limits:** Claude Code's permission rules (`--permission-mode dontAsk` plus an allowed list per stage) refuse anything not allowed as it happens. The host re-checks the result afterwards. Refused actions are recorded on the run and counted in the PR.
+- **Tests and checks run in Docker too:** they run code an agent wrote, so the host runs them in a separate container with no login. You don't need the product's tools or a database on your computer.
 - **No GitHub token for agents:** the agents never get the GitHub token. The host does all Git and GitHub work.
 - **Run records:** stored in `runs/<id>/` (gitignored), with every agent action in `<stage>-events.jsonl`. They will move to Supabase.
 
@@ -101,8 +102,13 @@ advice = "fix what it finds, don't silence it"   # optional: told to the agents
 cannot_run = [2]                      # optional: exit codes that mean "the check could not run"
 ```
 
+To get a test database, add `services = ["postgres"]` above the first `[[suites]]`:
+- A PostgreSQL 16 database then runs inside the container of each agent and of the checks. Its address is in `DATABASE_URL`.
+- The factory empties it before every test run and check. Agents can empty it with `reset-db`.
+- The product connects as an ordinary user, not an administrator. Administrators skip row-level security, so tests of tenant isolation would prove nothing.
+
 - **All commands run from the repo root, one at a time, without a shell.** Use the tool's own option for a folder (`uv run --directory backend`), not `cd`.
-- **Your computer runs these commands,** so the file is read from reviewed code on `main`, never from a pull request. A change to it counts only after a founder merges it.
+- **The factory runs these commands** in its own container, so the file is read from reviewed code on `main`, never from a pull request. A change to it counts only after a founder merges it.
 - **A mistake in the file stops the run** before any agent starts.
 
 ## Limits and usage
@@ -143,4 +149,5 @@ Until Dec 20, 2026 the agents ran on the OpenHands SDK with an API key. See `doc
 
 ## Testing the factory itself
 - **On every PR (no seat usage):** `uv run pytest -q` runs whole builds and fix rounds with scripted fake agents on a tiny temporary product repo. It checks when the factory stops, retries, builds again, opens a PR or pushes. GitHub runs it too (`.github/workflows/ci.yml`).
+- **The real container:** `tests/test_docker.py` is skipped if the image isn't built. GitHub builds the image on every PR and runs it there.
 - **After adding a tool or changing a stage:** do one real run with a small brief. The fake agents can't show how real agents behave.

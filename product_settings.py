@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 FILE = "factory.toml"
+SERVICES = ("postgres",)  # what the factory's Docker image can start
 SHELL_CHARACTERS = re.compile(r"[;&|<>$`\\\n*()]")
 
 
@@ -87,6 +88,7 @@ class Settings:
     builder_commands: tuple[str, ...]  # what the builder's commands may start with
     suites: tuple[Suite, ...]
     checks: tuple[Check, ...]
+    services: tuple[str, ...] = ()     # started next to the agents and the checks
 
     def is_test(self, path: str) -> bool:
         return matches(path, self.tests)
@@ -160,12 +162,16 @@ def parse(text: str) -> Settings:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise SettingsError(f"not valid TOML: {e}") from e
-    _only(data, {"tests", "protected", "builder_commands", "suites", "checks"}, "the file")
+    _only(data, {"tests", "protected", "builder_commands", "suites", "checks", "services"}, "the file")
     tests = _patterns(data, "tests", required=True)
     protected = tuple(dict.fromkeys((FILE, *_patterns(data, "protected"))))
     builder = tuple(_strings(data, "builder_commands", "the file", required=True))
     for prefix in builder:
         _command(prefix)
+
+    services = tuple(_strings(data, "services", "the file"))
+    if unknown := sorted(set(services) - set(SERVICES)):
+        raise SettingsError(f"services: the factory doesn't have {', '.join(unknown)}, only {', '.join(SERVICES)}")
 
     suites, checks = [], []
     for i, item in enumerate(_tables(data, "suites", required=True), 1):
@@ -197,7 +203,7 @@ def parse(text: str) -> Settings:
     for command in [s.command for s in suites] + [c.command for c in checks]:
         if not any(command.words[:len(p)] == p for p in (tuple(shlex.split(b)) for b in builder)):
             raise SettingsError(f"`{command}` doesn't start with one of builder_commands, so the builder couldn't run it")
-    return Settings(FILE, tests, protected, builder, tuple(suites), tuple(checks))
+    return Settings(FILE, tests, protected, builder, tuple(suites), tuple(checks), services)
 
 
 def _command(text: str, folder: str = "") -> Command:
