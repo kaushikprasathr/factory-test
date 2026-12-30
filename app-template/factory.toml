@@ -1,0 +1,56 @@
+# How the factory works on this app. The format is described in the factory's README.
+# The factory reads this file from main only, and no agent may change it.
+
+tests = ["backend/tests/**"]
+# Agents may not weaken the checks they have to pass.
+protected = [
+  ".github/**",
+  "backend/ruff.toml",
+  "backend/mypy.ini",
+  "frontend/eslint.config.js",
+  "frontend/tsconfig.json",
+]
+services = ["postgres"]
+npm_folders = ["frontend"]
+# Each check names its settings file, so a second one in a subfolder has no effect.
+# The frontend tools are called directly, not through package.json scripts, which agents can change.
+builder_commands = [
+  "uv run --directory backend",
+  "uv add --directory backend",
+  "npm --prefix frontend install",
+  "node frontend/node_modules/typescript/bin/tsc",
+  "node frontend/node_modules/eslint/bin/eslint.js",
+]
+
+[[suites]]
+name = "backend"
+runner = "pytest"
+command = "uv run --directory backend pytest -q"
+folder = "backend"
+coverage = "app"
+
+[[checks]]
+key = "code_check"
+label = "Backend code (Ruff)"
+command = "uv run --directory backend ruff check --config ruff.toml"
+folder = "backend"
+on_test_files = true
+advice = "fix what it finds, don't silence it with `# noqa`"
+
+[[checks]]
+key = "type_check"
+label = "Backend types (mypy)"
+command = "uv run --directory backend mypy --config-file mypy.ini"
+advice = "fix the types, don't hide an error with `# type: ignore`, `Any` or `cast`"
+
+[[checks]]
+key = "frontend_type_check"
+label = "Frontend types (TypeScript)"
+command = "node frontend/node_modules/typescript/bin/tsc -p frontend"
+advice = "fix the types, don't hide an error with `any` or `as`"
+
+[[checks]]
+key = "frontend_code_check"
+label = "Frontend code (ESLint)"
+command = "node frontend/node_modules/eslint/bin/eslint.js -c frontend/eslint.config.js --max-warnings 0 frontend"
+advice = "fix the code; comments that switch a rule off have no effect here"

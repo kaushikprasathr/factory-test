@@ -36,7 +36,7 @@ Lean AI software factory (test). It turns a reviewed brief into a reviewed PR on
 1. Install and start Docker Desktop. Install `uv`, `gh` and Claude Code.
 2. Build the factory's image once (Claude Code 2.1.353, Python 3.12, uv, Opengrep 2.2.0 and PostgreSQL 16). It takes a few minutes and works on Apple and on Intel/AMD computers. Do it again whenever the version in the image name changes:
    ```
-   docker build -t factory-claude:2.1.353-opengrep2.2.0-pg16 .
+   docker build -t factory-claude:2.1.353-opengrep2.2.0-pg16-npm .
    ```
 3. Create a seat token with **your own** Team seat:
    ```
@@ -106,6 +106,13 @@ To get a test database, add `services = ["postgres"]` above the first `[[suites]
 - A PostgreSQL 16 database then runs inside the container of each agent and of the checks. Its address is in `DATABASE_URL`.
 - The factory empties it before every test run and check. Agents can empty it with `reset-db`.
 - The product connects as an ordinary user, not an administrator. Administrators skip row-level security, so tests of tenant isolation would prove nothing.
+
+For a frontend, add `npm_folders = ["frontend"]` in the same place:
+- The packages in its lock file are installed inside each container. Your own `node_modules` is never used.
+- Packages can't run their own install scripts, because harmful packages often use those.
+- Call the tools directly (`node frontend/node_modules/eslint/bin/eslint.js`), not through `package.json` scripts: an agent could change a script so that it always passes.
+
+**Starting a new app?** Copy [`app-template/`](app-template/README.md): it holds a complete `factory.toml` and the settings for the checks, and no app code.
 
 - **All commands run from the repo root, one at a time, without a shell.** Use the tool's own option for a folder (`uv run --directory backend`), not `cd`.
 - **The factory runs these commands** in its own container, so the file is read from reviewed code on `main`, never from a pull request. A change to it counts only after a founder merges it.

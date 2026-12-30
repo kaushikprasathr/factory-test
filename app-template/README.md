@@ -1,0 +1,19 @@
+# App template
+
+Settings and checks for a new app that the factory will build. **There is no app code here:** the first brief makes the agents create it.
+
+To start an app, copy everything in this folder, hidden files included, into the empty app repo and replace this README.
+
+| File | What it is |
+|---|---|
+| `factory.toml` | Tells the factory where the tests are and which checks to run |
+| `backend/` | Python packages, and the settings for Ruff and mypy |
+| `frontend/` | React packages, and the settings for TypeScript and ESLint |
+
+Good to know:
+- **The first brief must create both parts:** a small backend with a test, and a first page in `frontend/src`. The checks fail while either is empty.
+- **TypeScript stays on 6.0** until typescript-eslint supports 7.
+- **The `overrides` entry in `package.json`** is there because eslint-plugin-jsx-a11y doesn't list ESLint 10 yet. Remove it when it does.
+- **The settings of the checks are protected:** an agent can't change them. A founder changes them in a normal pull request.
+
+Not here yet: frontend tests, browser tests, security rules, the GitHub checks, and the rules for agents (`AGENTS.md`).

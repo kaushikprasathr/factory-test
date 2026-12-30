@@ -1,0 +1,11 @@
+[lint]
+# F, E, W: likely mistakes. I: import order. B: common bug patterns. UP: outdated syntax.
+# S: unsafe code. BLE: catching every exception. T20: print (could leak private data).
+select = ["E", "F", "W", "I", "B", "UP", "S", "BLE", "T20"]
+ignore = ["E501"]  # line length is a formatting choice, not a mistake
+
+[lint.per-file-ignores]
+"tests/**" = ["S101"]  # pytest uses assert
+
+[lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Security"]  # FastAPI's normal style

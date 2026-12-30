@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -40,7 +41,7 @@ HERE = Path(__file__).resolve().parent
 RUNS = HERE / "runs"
 # Factory GitHub identity lives in its own gh config dir, separate from other accounts.
 GH_CONFIG_DIR = Path(os.environ.get("FACTORY_GH_CONFIG_DIR", Path.home() / ".config" / "gh-factory"))
-IMAGE = "factory-claude:2.1.353-opengrep2.2.0-pg16"  # built from ./Dockerfile; versions pinned
+IMAGE = "factory-claude:2.1.353-opengrep2.2.0-pg16-npm"  # built from ./Dockerfile; versions pinned
 # One model per stage: stronger model plans, cheaper model codes.
 PLAN_MODEL = "claude-opus-5-5"
 BUILD_MODEL = "claude-sonnet-5-6"
@@ -239,6 +240,49 @@ def service_env(s: Settings) -> list[str]:
     return ["-e", "FACTORY_POSTGRES=1", "-e", f"DATABASE_URL={DATABASE_URL}"] if "postgres" in s.services else []
 
 
+NPM_CACHE = "factory-npm-cache"  # shared by all runs; npm checks every cached package against the lock file
+
+
+def npm_volumes(container: str, s: Settings) -> list[str]:
+    """Docker options that give each npm folder its own empty node_modules, for this container only.
+
+    The founder's own node_modules is never used: it holds programs for another system, and an agent could change it.
+    """
+    options = ["-v", f"{NPM_CACHE}:/home/node/.npm"] if s.npm_folders else []
+    for i, folder in enumerate(s.npm_folders, 1):
+        volume = f"{container}-npm{i}"
+        subprocess.run(["docker", "volume", "create", volume], check=True, capture_output=True)
+        atexit.register(subprocess.run, ["docker", "volume", "rm", "-f", volume], capture_output=True)
+        subprocess.run(["docker", "run", "--rm", "-u", "0", "--entrypoint", "chown", "-v", f"{volume}:/v", IMAGE,
+                        "node:node", "/v"], check=True, capture_output=True)
+        options += ["-v", f"{volume}:{REPO_IN_CONTAINER}/{folder}/node_modules"]
+    return options
+
+
+installed: dict[str, str] = {}  # npm folder -> fingerprint of the package files installed in the checks container
+
+
+def install_packages(repo: Path, s: Settings) -> subprocess.CompletedProcess[str] | None:
+    """Install npm packages in the checks container if the package files changed. The failed command, or None."""
+    for folder in s.npm_folders:
+        files = [repo / folder / name for name in ("package.json", "package-lock.json")]
+        fingerprint = hashlib.sha256(b"|".join(p.read_bytes() for p in files if p.exists())).hexdigest()
+        if installed.get(folder) == fingerprint:
+            continue
+        words = ["npm", "--prefix", folder, "ci", "--prefer-offline"]
+        out = subprocess.run(["docker", "exec", CHECKS_CONTAINER, *words], capture_output=True, text=True)
+        if out.returncode != 0:
+            return subprocess.CompletedProcess(words, 1, "", f"`{' '.join(words)}` failed, so nothing ran:\n{out.stderr}")
+        installed[folder] = fingerprint
+    return None
+
+
+def agent_options(container: str, s: Settings) -> list[str]:
+    """What an agent that runs commands needs in its container: services and npm packages."""
+    npm = ["-e", f"FACTORY_NPM={' '.join(s.npm_folders)}", *npm_volumes(container, s)] if s.npm_folders else []
+    return service_env(s) + npm
+
+
 CHECKS_CONTAINER = f"factory-checks-{uuid.uuid4().hex[:8]}"  # one per factory command
 
 
@@ -250,14 +294,16 @@ def start_checks(repo: Path, s: Settings) -> None:
     the factory is killed.
     """
     ensure_image()
+    installed.clear()
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG")}
     out = subprocess.run(
         ["docker", "run", "-d", "--rm", "--name", CHECKS_CONTAINER, "--cap-drop", "ALL",
          "--security-opt", "no-new-privileges", "-e", "RUFF_OUTPUT_FORMAT=concise", *service_env(s),
-         "-v", f"{repo}:{REPO_IN_CONTAINER}", "-w", REPO_IN_CONTAINER, IMAGE, "sleep", "10800"],
+         "-v", f"{repo}:{REPO_IN_CONTAINER}", *npm_volumes(CHECKS_CONTAINER, s), "-w", REPO_IN_CONTAINER, IMAGE, "sleep", "10800"],
         capture_output=True, text=True, env=env)
     if out.returncode != 0:
         sys.exit(f"Could not start the container for the tests and checks: {out.stderr.strip()[-500:]}")
+    # Registered after the volumes, so it runs before they are removed.
     atexit.register(subprocess.run, ["docker", "rm", "-f", CHECKS_CONTAINER], capture_output=True)
     for _ in range(60):
         if subprocess.run(["docker", "exec", CHECKS_CONTAINER, "test", "-f", "/tmp/factory-ready"],
@@ -270,6 +316,8 @@ def start_checks(repo: Path, s: Settings) -> None:
 
 def in_checks(repo: Path, words: list[str], s: Settings) -> subprocess.CompletedProcess[str]:
     """Run one test or check command in the checks container, on an empty test database."""
+    if words[0] in ("node", "npm", "npx") and (failed := install_packages(repo, s)):
+        return failed
     if "postgres" in s.services:
         reset = subprocess.run(["docker", "exec", CHECKS_CONTAINER, "reset-db"], capture_output=True, text=True)
         if reset.returncode != 0:
@@ -307,7 +355,7 @@ def run_stage(stage: str, model: str, repo: Path, run_dir: Path, message: str, b
     mount = f"{repo}:{REPO_IN_CONTAINER}" + (":ro" if rules["repo_ro"] else "")
     name = f"factory-{run_dir.name}-{stage}"
     cmd = ["docker", "run", "--rm", "-i", "--name", name,
-           "-e", "CLAUDE_CODE_OAUTH_TOKEN", *(() if stage == "plan" else service_env(settings)), "-v", mount, "-w", REPO_IN_CONTAINER, IMAGE,
+           "-e", "CLAUDE_CODE_OAUTH_TOKEN", *(() if stage == "plan" else agent_options(name, settings)), "-v", mount, "-w", REPO_IN_CONTAINER, IMAGE,
            "claude", "-p", "--output-format", "stream-json", "--verbose",
            "--model", model, "--permission-mode", "dontAsk",
            "--tools", rules["tools"], "--allowedTools", *rules["allow"]]
@@ -711,7 +759,7 @@ def cmd_approve(args: argparse.Namespace) -> None:
         "github_id": who["id"],
         "source": "gh api user",
         "at": now(),
-        "plan_sha256": __import__("hashlib").sha256(plan.encode()).hexdigest(),
+        "plan_sha256": hashlib.sha256(plan.encode()).hexdigest(),
         "confirmed_read_plan": True,
         "criteria_missing_in_plan": missing,
     }
@@ -741,7 +789,7 @@ def cmd_build(args: argparse.Namespace) -> None:
     if record.get("status") != "approved" and not rebuild:
         sys.exit(f"Refusing to build: this run is '{record.get('status')}'.")
     plan = (run_dir / "PLAN.md").read_text()
-    sha = __import__("hashlib").sha256(plan.encode()).hexdigest()
+    sha = hashlib.sha256(plan.encode()).hexdigest()
     if sha != record["approval"]["plan_sha256"]:
         sys.exit("Refusing to build: PLAN.md changed after approval.")
     this_factory = factory_commit()
