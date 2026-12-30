@@ -50,13 +50,14 @@ def agents(monkeypatch):
     a = Agents()
     a.script, a.calls, a.messages = {}, [], []
 
-    def fake_run_stage(stage, model, repo, run_dir, message, budget, system=None):
+    def fake_run_stage(stage, model, repo, run_dir, message, budget, settings, system=None):
         a.calls.append(stage)
         a.messages.append(message)
         step = a.script[stage].pop(0)
         stopped = {"code": "error", "detail": "session limit reached"} if step == LIMIT else None
         if not stopped:
             for path, text in step.items():
+                (repo / path).parent.mkdir(parents=True, exist_ok=True)
                 (repo / path).write_text(text)
         return {"status": "stopped" if stopped else "finished", "reply": "F1: fixed", "stopped": stopped,
                 "seat_limit_hit": bool(stopped), "over_budget": False, "cost_usd": 0.1, "seconds": 1,
