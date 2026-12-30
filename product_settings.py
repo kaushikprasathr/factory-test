@@ -55,15 +55,20 @@ class Command:
         return [*words, *extra]
 
 
+# The test runners the factory knows, and the test files each one runs.
+RUNNERS = {"pytest": (".py",), "vitest": (".test.ts", ".test.tsx")}
+
+
 @dataclass(frozen=True)
 class Suite:
-    """One set of pytest tests."""
+    """One set of tests that one runner runs."""
     name: str
     command: Command
-    coverage: str | None = None  # the package to measure, e.g. "app"
+    coverage: str | None = None  # the package or folder to measure, e.g. "app"
+    runner: str = "pytest"
 
     def files(self, paths: list[str]) -> list[str]:
-        return [p for p in paths if p.endswith(".py") and self.command.owns(p)]
+        return [p for p in paths if p.endswith(RUNNERS[self.runner]) and self.command.owns(p)]
 
 
 @dataclass(frozen=True)
@@ -73,11 +78,12 @@ class Check:
     label: str
     command: Command
     advice: str = ""             # told to the agents, e.g. what they must not do to make it pass
-    on_test_files: bool = False  # the tester also runs it, on the .py test files it changed
+    on_test_files: bool = False  # the tester also runs it, on the test files it changed
+    file_types: tuple[str, ...] = (".py",)  # which of those files it can check
     cannot_run: tuple[int, ...] = ()  # exit codes that mean "the check itself could not run"
 
     def files(self, paths: list[str]) -> list[str]:
-        return [p for p in paths if p.endswith(".py") and self.command.owns(p)]
+        return [p for p in paths if p.endswith(self.file_types) and self.command.owns(p)]
 
 
 @dataclass(frozen=True)
@@ -183,24 +189,28 @@ def parse(text: str) -> Settings:
     for i, item in enumerate(_tables(data, "suites", required=True), 1):
         where = f"suite {i}"
         _only(item, {"name", "runner", "command", "folder", "coverage"}, where)
-        if _string(item, "runner", where) != "pytest":
-            raise SettingsError(f"{where}: runner must be \"pytest\", the only one the factory knows so far")
+        runner = _string(item, "runner", where)
+        if runner not in RUNNERS:
+            raise SettingsError(f"{where}: runner must be one of {', '.join(RUNNERS)}")
         suites.append(Suite(_string(item, "name", where), _table_command(item, where),
-                            _string(item, "coverage", where, required=False) or None))
+                            _string(item, "coverage", where, required=False) or None, runner))
     for i, item in enumerate(_tables(data, "checks"), 1):
         where = f"check {i}"
-        _only(item, {"key", "label", "command", "folder", "advice", "on_test_files", "cannot_run"}, where)
+        _only(item, {"key", "label", "command", "folder", "advice", "on_test_files", "file_types", "cannot_run"}, where)
         key = _string(item, "key", where)
         if not re.fullmatch(r"[a-z][a-z0-9_]*_check", key):
             raise SettingsError(f"{where}: key {key!r} must be lowercase and end in _check, e.g. \"type_check\"")
         on_tests = item.get("on_test_files", False)
         if not isinstance(on_tests, bool):
             raise SettingsError(f"{where}: on_test_files must be true or false")
+        types = tuple(_strings(item, "file_types", where)) or (".py",)
+        if not all(re.fullmatch(r"(\.[a-z]+)+", t) for t in types):
+            raise SettingsError(f"{where}: file_types must be endings such as \".ts\"")
         codes = item.get("cannot_run", [])
         if not isinstance(codes, list) or not all(type(c) is int and c > 0 for c in codes):
             raise SettingsError(f"{where}: cannot_run must be a list of exit codes above 0")
         checks.append(Check(key, _string(item, "label", where), _table_command(item, where),
-                            _string(item, "advice", where, required=False), on_tests, tuple(codes)))
+                            _string(item, "advice", where, required=False), on_tests, types, tuple(codes)))
 
     for what, names in (("suite names", [s.name for s in suites]), ("check keys", [c.key for c in checks])):
         if len(set(names)) != len(names):

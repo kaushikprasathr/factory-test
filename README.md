@@ -87,17 +87,18 @@ builder_commands = ["uv run"]         # what the builder's commands may start wi
 
 [[suites]]                            # one per set of tests
 name = "backend"
-runner = "pytest"                     # the only runner so far
+runner = "pytest"                     # or "vitest", for *.test.ts and *.test.tsx files
 command = "uv run --directory backend pytest -q"
 folder = "backend"                    # where the command works; file paths are passed relative to it
-coverage = "app"                      # optional: the package to measure
+coverage = "app"                      # optional: the package or folder to measure
 
 [[checks]]                            # run after the builder and the fixer
 key = "code_check"                    # a failure stops the run as "code_check_failed"
 label = "Code check (ruff)"
 command = "uv run --directory backend ruff check"
 folder = "backend"
-on_test_files = true                  # the tester also runs it, on the .py test files it changed
+on_test_files = true                  # the tester also runs it, on the test files it changed
+file_types = [".py"]                  # optional: which of those files it can check (".py" if left out)
 advice = "fix what it finds, don't silence it"   # optional: told to the agents
 cannot_run = [2]                      # optional: exit codes that mean "the check could not run"
 ```
