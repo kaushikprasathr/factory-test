@@ -1,0 +1,9 @@
+#!/bin/sh
+# Starts the test database if the product uses one, then runs the given command.
+set -e
+if [ "$FACTORY_POSTGRES" = "1" ]; then
+  pg_ctl -D "$PGDATA" -l /tmp/postgres.log -w start >/dev/null || { cat /tmp/postgres.log >&2; exit 1; }
+  reset-db >/dev/null
+fi
+touch /tmp/factory-ready
+exec "$@"

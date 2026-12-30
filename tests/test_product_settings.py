@@ -57,6 +57,7 @@ def test_patterns(path, pattern, expected):
     ('key = "docs_check"', 'key = "code_check"', "different from each other"),
     ('key = "docs_check"', 'key = "docs"', "end in _check"),
     ("cannot_run = [2]", "cannot_run = [0]", "above 0"),
+    ('protected = ', 'services = ["mysql"]\nprotected = ', "doesn't have mysql"),
     ("on_test_files = true", "on_tests = true", "unknown setting on_tests"),
     ("[[suites]]", "[suites]", "as \\[\\[suites\\]\\]"),
     ('name = "backend"', "name = backend", "not valid TOML"),
