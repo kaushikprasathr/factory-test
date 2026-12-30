@@ -111,6 +111,26 @@ def database_note(s: Settings) -> str:
             if "postgres" in s.services else "")
 
 
+def naming_rule(s: Settings, prefix: str) -> str:
+    """How the tester names a test, for each runner: `prefix` is "acN" or "fix"."""
+    rules = {"pytest": f"test_{prefix}_<what>", "vitest": f'test("{prefix.replace("ac", "AC-")}: <what>", ...)'}
+    used = [r for r in rules if any(x.runner == r for x in s.suites)]
+    return " or ".join(f"{rules[r]}" + (f" ({r})" if len(used) > 1 else "") for r in used)
+
+
+def runner_notes(s: Settings) -> str:
+    used = {x.runner for x in s.suites}
+    notes = ""
+    if "pytest" in used:
+        notes += ("- Hypothesis is available for property-based tests in Python; use it where many inputs of one shape "
+                  "must behave the same.\n")
+    if "vitest" in used:
+        notes += ("- Test a screen the way a person uses it: find things by role, label or text with Testing Library, and act "
+                  "with user-event. Name these files `*.test.tsx` or `*.test.ts`; other files don't run. Write each title "
+                  "as plain text inside `test(...)`. Don't use snapshots.\n")
+    return notes
+
+
 def tester_commands(s: Settings) -> str:
     extra = [c for c in s.checks if c.on_test_files]
     text = f"Run tests with {suites_text(s)}, followed by a test file."
@@ -298,7 +318,7 @@ def start_checks(repo: Path, s: Settings) -> None:
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG")}
     out = subprocess.run(
         ["docker", "run", "-d", "--rm", "--name", CHECKS_CONTAINER, "--cap-drop", "ALL",
-         "--security-opt", "no-new-privileges", "-e", "RUFF_OUTPUT_FORMAT=concise", *service_env(s),
+         "--security-opt", "no-new-privileges", "-e", "RUFF_OUTPUT_FORMAT=concise", "-e", "NO_COLOR=1", *service_env(s),
          "-v", f"{repo}:{REPO_IN_CONTAINER}", *npm_volumes(CHECKS_CONTAINER, s), "-w", REPO_IN_CONTAINER, IMAGE, "sleep", "10800"],
         capture_output=True, text=True, env=env)
     if out.returncode != 0:
@@ -923,17 +943,55 @@ def run_tests(repo: Path, s: Settings) -> dict:
     """Every suite, whole. exit_code is 0 only if all of them pass."""
     exit_code, tail, output = 0, [], []
     for suite in s.suites:
-        proc = in_checks(repo, suite.command.host("--tb=short"), s)
+        proc = in_checks(repo, suite.command.host(*(["--tb=short"] if suite.runner == "pytest" else [])), s)
         label = f"{suite.name}: " if len(s.suites) > 1 else ""
-        tail += [label + line for line in proc.stdout.strip().splitlines()[-1:]]
+        lines = proc.stdout.strip().splitlines()
+        if suite.runner == "vitest":  # its last line is the duration
+            lines = [" ".join(x.split()) for x in lines if re.match(r"\s*Tests\s", x)]
+        tail += [label + line for line in lines[-1:]]
         if proc.returncode != 0:
             exit_code = exit_code or proc.returncode
             output.append(f"### Failing tests (`{suite.command}`)\n{(proc.stdout + proc.stderr).strip()[-4000:]}")
     return {"exit_code": exit_code, "tail": tail, "output": "\n\n".join(output)}
 
 
+def test_report(repo: Path, suite: product_settings.Suite, files: list[str], s: Settings) -> tuple[int, str]:
+    """Run these files. The exit code, and the report in JUnit's XML format ("" if the runner wrote none)."""
+    path = f"/tmp/factory-{uuid.uuid4().hex}.xml"  # inside the checks container; new for every run
+    options = {"pytest": [f"--junitxml={path}"],
+               "vitest": ["--reporter=default", "--reporter=junit", f"--outputFile.junit={path}"]}[suite.runner]
+    proc = in_checks(repo, suite.command.host(*options, *map(suite.command.relative, files)), s)
+    xml = in_checks(repo, ["cat", path], s)
+    return proc.returncode, xml.stdout if xml.returncode == 0 else ""
+
+
+def vitest_cases(xml: str, suite: product_settings.Suite, files: list[str]) -> tuple[dict[str, str], list[str]]:
+    """Outcome of every test case, and the files that could not be loaded.
+
+    Vitest reports a file it can't load (e.g. it imports code that doesn't exist yet) as one failed test that is named
+    after the file. That is not a test.
+    """
+    import xml.etree.ElementTree as ET
+    by_path = {suite.command.relative(f): f for f in files}
+    outcomes, not_loaded = {}, []
+    for case in ET.fromstring(xml).iter("testcase") if xml else ():
+        path, name = case.get("classname", ""), case.get("name", "")
+        if path not in by_path:  # vitest also runs files whose path only contains the given one
+            continue
+        if name == path:
+            not_loaded.append(by_path[path])
+            continue
+        tags = {c.tag for c in case}
+        outcome = "failed" if tags & {"failure", "error"} else "skipped" if "skipped" in tags else "passed"
+        key = f"{Path(path).name}: {name}"
+        while key in outcomes:  # two cases may have the same title
+            key += " (again)"
+        outcomes[key] = outcome
+    return outcomes, not_loaded
+
+
 def run_new_tests(repo: Path, run_dir: Path, name: str, files: list[str], s: Settings) -> dict:
-    """Run only these test files. Per-test outcomes, plus the files whose suite failed without running a test."""
+    """Run only these test files. Per-test outcomes, plus the files that failed without running a test."""
     import xml.etree.ElementTree as ET
     outcomes: dict[str, str] = {}
     not_loaded: list[str] = []
@@ -941,50 +999,86 @@ def run_new_tests(repo: Path, run_dir: Path, name: str, files: list[str], s: Set
         mine = suite.files(files)
         if not mine:
             continue
-        report = f"/tmp/factory-{uuid.uuid4().hex}.xml"  # inside the checks container; new for every run
+        exit_code, xml = test_report(repo, suite, mine, s)
+        if xml:
+            (run_dir / f"{name}-{i}.xml").write_text(xml)
+        if suite.runner == "vitest":
+            found, bad = vitest_cases(xml, suite, mine)
+            not_loaded += bad or (mine if not found and exit_code != 0 else [])
+            outcomes |= found
+            continue
         names = test_names(repo, mine)
-        proc = in_checks(repo, suite.command.host(f"--junitxml={report}", *map(suite.command.relative, mine)), s)
-        xml = in_checks(repo, ["cat", report], s)
-        if xml.returncode == 0:
-            (run_dir / f"{name}-{i}.xml").write_text(xml.stdout)
         found = {}
-        for case in ET.fromstring(xml.stdout).iter("testcase") if xml.returncode == 0 else ():
+        for case in ET.fromstring(xml).iter("testcase") if xml else ():
             failed = any(c.tag in ("failure", "error") for c in case)
             skipped = any(c.tag == "skipped" for c in case)
             if case.get("name", "").split("[")[0] in names:
                 found[case.get("name", "")] = "failed" if failed else "skipped" if skipped else "passed"
-        if not found and proc.returncode != 0:
+        if not found and exit_code != 0:
             not_loaded += mine
         outcomes |= found
     return {"outcomes": outcomes, "not_loaded": not_loaded}
 
 
+# The title of a vitest test: test("title", ...), test.skip("title", ...) or test.each([...])("title", ...).
+VITEST_TITLE = re.compile(r"""^\s*(?:test|it)(?:\.\w+)*\s*(?:\(\s*\[.*?\](?:\s*as\s+const)?\s*,?\s*\)\s*)?\(\s*(["'`])(.*?)(?<!\\)\1""",
+                          re.M | re.S)
+
+
 def test_names(repo: Path, files: list[str]) -> list[str]:
-    return sorted({n for f in files for n in re.findall(r"^\s*(?:async\s+)?def (test_\w+)", (repo / f).read_text(), re.M)})
+    """Names of the tests written in these files: Python functions, or "<file>: <title>" for vitest."""
+    names = set()
+    for f in files:
+        text = (repo / f).read_text()
+        if f.endswith(".py"):
+            names |= set(re.findall(r"^\s*(?:async\s+)?def (test_\w+)", text, re.M))
+        else:
+            names |= {f"{Path(f).name}: {title}" for _, title in VITEST_TITLE.findall(text)}
+    return sorted(names)
+
+
+def without_case(name: str) -> str:
+    """A pytest case without its parameters: "test_a[1]" is a case of test_a. Vitest titles stay as they are."""
+    return name.split("[")[0] if name.startswith("test_") else name
+
+
+def covers_criterion(name: str, n: str) -> bool:
+    return bool(re.match(rf"test_ac{n}(?!\d)", name) or re.match(rf"\S+: AC-{n}(?!\d)", name))
 
 
 def collected_cases(repo: Path, files: list[str], s: Settings) -> int | None:
-    """Number of test cases pytest collects (parametrised cases counted separately)."""
+    """Number of test cases (parametrised cases counted separately)."""
     total = None
     for suite in s.suites:
         mine = suite.files(files)
         if not mine:
             continue
-        proc = in_checks(repo, suite.command.host("--collect-only", *map(suite.command.relative, mine)), s)
-        m = re.search(r"(\d+) tests? collected", proc.stdout)
-        if m:
-            total = (total or 0) + int(m.group(1))
+        if suite.runner == "vitest":  # its own listing doesn't count parametrised cases, so run them
+            count = len(vitest_cases(test_report(repo, suite, mine, s)[1], suite, mine)[0])
+        else:
+            proc = in_checks(repo, suite.command.host("--collect-only", *map(suite.command.relative, mine)), s)
+            m = re.search(r"(\d+) tests? collected", proc.stdout)
+            count = int(m.group(1)) if m else 0
+        if count:
+            total = (total or 0) + count
     return total
 
 
 def coverage_text(repo: Path, s: Settings) -> str:
-    """Line coverage per suite, e.g. "app/ 100%", for suites that measure it and have pytest-cov installed."""
+    """Line coverage per suite, e.g. "app/ 100%", for suites that measure it and have the tool for it installed."""
     parts = []
     for suite in s.suites:
         if not suite.coverage:
             continue
-        proc = in_checks(repo, suite.command.host(f"--cov={suite.coverage}", "--cov-report=term"), s)
-        m = re.search(r"^TOTAL\s+.*?(\d+)%\s*$", proc.stdout, re.M)
+        if suite.runner == "vitest":
+            proc = in_checks(repo, suite.command.host(
+                "--coverage.enabled", f"--coverage.include={suite.coverage}/**", "--coverage.reporter=text",
+                "--coverage.reportsDirectory=/tmp/factory-coverage"), s)
+            # Columns: statements, branches, functions, lines.
+            m = re.search(r"^All files\s*(?:\|[^|]*){3}\|\s*(\d+)", proc.stdout, re.M)
+        else:
+            proc = in_checks(repo, suite.command.host(f"--cov={suite.coverage}", "--cov-report=term"), s)
+            m = re.search(r"^TOTAL\s+.*?(\d+)%\s*$", proc.stdout, re.M)
         if m:
             folder = "/".join(x for x in (suite.command.folder, suite.coverage) if x)
             parts.append(f"{folder}/ {m.group(1)}%")
@@ -1077,12 +1171,11 @@ def run_tester(repo: Path, run_dir: Path, record: dict, plan: str, s: Settings) 
         "- Test what the BRIEF requires, not what you guess the code will do. Use the brief's examples, "
         "and add the edge cases a wrong implementation would get wrong: near-misses that must be allowed "
         "and unusual forms that must still be denied.\n"
-        "- Every acceptance criterion AC-n gets at least one test named test_acN_<what>.\n"
+        "- Every acceptance criterion AC-n gets at least one test named {naming_rule(s, 'acN')}.\n"
         "- Each test must check the exact expected result (status, body, rule ID). Never accept "
         "several outcomes, e.g. `status in (200, 403)`.\n"
         f"- {BEHAVIOUR_ONLY}\n"
-        "- Hypothesis is available for property-based tests; use it where many inputs of one shape "
-        "must behave the same.\n"
+        f"{runner_notes(s)}"
         "- Follow AGENTS.md and use the existing test helpers. Import a new module only if the plan names it.\n"
         "- Run your tests: tests that need the new code are expected to FAIL now; that is correct. "
         "Fix only errors in the tests themselves. Do not write the feature code.\n"
@@ -1119,15 +1212,15 @@ def run_tester(repo: Path, run_dir: Path, record: dict, plan: str, s: Settings) 
     names = test_names(repo, files)
     before = run_new_tests(repo, run_dir, "tests-before-code", files, s)
     outcomes = before["outcomes"]
-    failed = {n.split("[")[0] for n, o in outcomes.items() if o == "failed"} | set(test_names(repo, before["not_loaded"]))
+    failed = {without_case(n) for n, o in outcomes.items() if o == "failed"} | set(test_names(repo, before["not_loaded"]))
     criteria = sorted(set(re.findall(r"\*\*AC-(\d+)\*\*", record["brief_text"])), key=int)
     record["tests"].update({
         "count": len(names),
         "import_error_before_code": bool(before["not_loaded"]),
         "failed_before_code": sorted(failed),
-        "passed_before_code": sorted({n.split("[")[0] for n, o in outcomes.items() if o == "passed"} - failed),
+        "passed_before_code": sorted({without_case(n) for n, o in outcomes.items() if o == "passed"} - failed),
         "criteria_without_test": [f"AC-{n}" for n in criteria
-                                  if not any(re.match(rf"test_ac{n}(?!\d)", t) for t in names)],
+                                  if not any(covers_criterion(t, n) for t in names)],
     })
     git(repo, "add", "--", *changed_tests(repo, "HEAD", s))  # test data files too
     git(repo, "commit", "-q", "-m",
@@ -1385,11 +1478,11 @@ def cmd_fix(args: argparse.Namespace) -> None:
             "- If it is about a test (weak, wrong or missing), change or add that test so it checks the exact "
             "expected behaviour from the brief.\n"
             "- If it is about the code, add a regression test that FAILS with the current code and will pass once "
-            "the code is fixed, when such a test is possible. Name it test_fix_<what>. If no test can show it "
+            f"the code is fixed, when such a test is possible. Name it {naming_rule(settings, 'fix')}. If no test can show it "
             "(for example a missing document), say so.\n"
             f"Rules: change files ONLY under {settings.tests_text}. Do not fix the code. Each test checks one exact result; never "
             f"accept several outcomes. {BEHAVIOUR_ONLY} Follow AGENTS.md and use the existing test helpers. "
-            f"{tester_commands(settings)} Do not commit. "
+            f"\n{runner_notes(settings)}{tester_commands(settings)} Do not commit. "
             "Finish with a list: finding → test name → fails or passes now.\n\n" + context
         )
         t_stage = run_with_retry("fixtest", TEST_MODEL, repo, run_dir, msg, TEST_BUDGET_USD, settings,
