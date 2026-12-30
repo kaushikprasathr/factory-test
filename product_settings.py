@@ -89,6 +89,7 @@ class Settings:
     suites: tuple[Suite, ...]
     checks: tuple[Check, ...]
     services: tuple[str, ...] = ()     # started next to the agents and the checks
+    npm_folders: tuple[str, ...] = ()  # folders with a package.json; their packages are installed in the container
 
     def is_test(self, path: str) -> bool:
         return matches(path, self.tests)
@@ -162,7 +163,7 @@ def parse(text: str) -> Settings:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise SettingsError(f"not valid TOML: {e}") from e
-    _only(data, {"tests", "protected", "builder_commands", "suites", "checks", "services"}, "the file")
+    _only(data, {"tests", "protected", "builder_commands", "suites", "checks", "services", "npm_folders"}, "the file")
     tests = _patterns(data, "tests", required=True)
     protected = tuple(dict.fromkeys((FILE, *_patterns(data, "protected"))))
     builder = tuple(_strings(data, "builder_commands", "the file", required=True))
@@ -172,6 +173,11 @@ def parse(text: str) -> Settings:
     services = tuple(_strings(data, "services", "the file"))
     if unknown := sorted(set(services) - set(SERVICES)):
         raise SettingsError(f"services: the factory doesn't have {', '.join(unknown)}, only {', '.join(SERVICES)}")
+
+    npm_folders = tuple(f.rstrip("/") for f in _strings(data, "npm_folders", "the file"))
+    for folder in npm_folders:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*", folder):
+            raise SettingsError(f"npm_folders: {folder!r} must be a plain folder name inside the repo")
 
     suites, checks = [], []
     for i, item in enumerate(_tables(data, "suites", required=True), 1):
@@ -203,7 +209,7 @@ def parse(text: str) -> Settings:
     for command in [s.command for s in suites] + [c.command for c in checks]:
         if not any(command.words[:len(p)] == p for p in (tuple(shlex.split(b)) for b in builder)):
             raise SettingsError(f"`{command}` doesn't start with one of builder_commands, so the builder couldn't run it")
-    return Settings(FILE, tests, protected, builder, tuple(suites), tuple(checks), services)
+    return Settings(FILE, tests, protected, builder, tuple(suites), tuple(checks), services, npm_folders)
 
 
 def _command(text: str, folder: str = "") -> Command:

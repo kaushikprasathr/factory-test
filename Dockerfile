@@ -44,6 +44,9 @@ RUN chown node:node /home/node/.cache /home/node/.cache/opengrep /home/node/.cac
 COPY --chmod=755 docker/factory-entry docker/reset-db /usr/local/bin/
 
 USER node
+# npm packages may not run their own install scripts: that is how most harmful packages do their damage.
+ENV npm_config_ignore_scripts=true npm_config_audit=false npm_config_fund=false npm_config_update_notifier=false
+RUN mkdir -p /home/node/.npm
 # The test database. It is reachable only from inside the container. The product connects as "app", an ordinary
 # user: an administrator would skip row-level security, so tests of tenant isolation would prove nothing.
 RUN initdb -U factory_admin --auth-local=trust --auth-host=scram-sha-256 --encoding=UTF8 --locale=C.UTF-8 >/dev/null \

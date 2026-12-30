@@ -1,9 +1,16 @@
 #!/bin/sh
-# Starts the test database if the product uses one, then runs the given command.
+# Prepares what the product needs (test database, npm packages), then runs the given command.
+# Nothing here may read stdin or write to stdout: they belong to the agent.
 set -e
 if [ "$FACTORY_POSTGRES" = "1" ]; then
   pg_ctl -D "$PGDATA" -l /tmp/postgres.log -w start >/dev/null || { cat /tmp/postgres.log >&2; exit 1; }
   reset-db >/dev/null
 fi
+for folder in $FACTORY_NPM; do
+  [ -f "$folder/package-lock.json" ] || continue
+  # If an unfinished change left the two package files out of step, install what package.json asks for.
+  npm --prefix "$folder" ci --prefer-offline </dev/null >/tmp/npm.log 2>&1 \
+    || npm --prefix "$folder" install </dev/null >>/tmp/npm.log 2>&1 || { tail -20 /tmp/npm.log >&2; exit 1; }
+done
 touch /tmp/factory-ready
 exec "$@"
