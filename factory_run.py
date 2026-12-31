@@ -325,7 +325,7 @@ def start_checks(repo: Path, s: Settings) -> None:
     installed.clear()
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG")}
     out = subprocess.run(
-        ["docker", "run", "-d", "--rm", "--name", CHECKS_CONTAINER, "--cap-drop", "ALL",
+        ["docker", "run", "-d", "--rm", "--init", "--name", CHECKS_CONTAINER, "--cap-drop", "ALL",
          "--security-opt", "no-new-privileges", "-e", "RUFF_OUTPUT_FORMAT=concise", "-e", "NO_COLOR=1", *service_env(s),
          "-v", f"{repo}:{REPO_IN_CONTAINER}", *npm_volumes(CHECKS_CONTAINER, s), "-w", REPO_IN_CONTAINER, IMAGE, "sleep", "10800"],
         capture_output=True, text=True, env=env)
@@ -382,7 +382,8 @@ def run_stage(stage: str, model: str, repo: Path, run_dir: Path, message: str, b
     rules = stage_tools(stage, settings)
     mount = f"{repo}:{REPO_IN_CONTAINER}" + (":ro" if rules["repo_ro"] else "")
     name = f"factory-{run_dir.name}-{stage}"
-    cmd = ["docker", "run", "--rm", "-i", "--name", name,
+    # --init clears stopped processes. Without it, an app that a browser test started can't be started again.
+    cmd = ["docker", "run", "--rm", "--init", "-i", "--name", name,
            "-e", "CLAUDE_CODE_OAUTH_TOKEN", *(() if stage == "plan" else agent_options(name, settings)), "-v", mount, "-w", REPO_IN_CONTAINER, IMAGE,
            "claude", "-p", "--output-format", "stream-json", "--verbose",
            "--model", model, "--permission-mode", "dontAsk",

@@ -290,7 +290,7 @@ def test_agents_cannot_change_the_settings_of_the_checks():
 
 def test_an_agents_container_gets_the_packages(app):
     name = f"{f.CHECKS_CONTAINER}-agent"
-    out = subprocess.run(["docker", "run", "--rm", "-i", "--name", name, *f.agent_options(name, S),
+    out = subprocess.run(["docker", "run", "--rm", "--init", "-i", "--name", name, *f.agent_options(name, S),
                           "-v", f"{app}:{f.REPO_IN_CONTAINER}", f.IMAGE, "sh", "-c",
                           "cat; node frontend/node_modules/typescript/bin/tsc -p frontend && echo types ok"],
                          input="the message\n", capture_output=True, text=True)
