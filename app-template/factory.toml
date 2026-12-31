@@ -21,6 +21,7 @@ builder_commands = [
   "uv run --directory backend",
   "uv add --directory backend",
   "npm --prefix frontend install",
+  "secret-check",
   "node frontend/node_modules/typescript/bin/tsc",
   "node frontend/node_modules/eslint/bin/eslint.js",
   "node frontend/node_modules/vitest/vitest.mjs run",
@@ -47,6 +48,16 @@ name = "browser"
 runner = "playwright"
 command = "node frontend/node_modules/@playwright/test/cli.js test -c frontend/playwright.config.ts"
 folder = "frontend"
+
+# Runs before anything is pushed: after a push, a secret has already leaked.
+[[checks]]
+key = "secret_check"
+label = "Leaked secrets (Betterleaks)"
+command = "secret-check"
+on_test_files = true
+file_types = [".py", ".ts", ".tsx"]
+advice = "read secrets from the environment. If a test needs a made-up secret, put it together from parts in the code"
+cannot_run = [1, 2]
 
 [[checks]]
 key = "code_check"

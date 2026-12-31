@@ -41,7 +41,7 @@ HERE = Path(__file__).resolve().parent
 RUNS = HERE / "runs"
 # Factory GitHub identity lives in its own gh config dir, separate from other accounts.
 GH_CONFIG_DIR = Path(os.environ.get("FACTORY_GH_CONFIG_DIR", Path.home() / ".config" / "gh-factory"))
-IMAGE = "factory-claude:2.1.353-opengrep2.2.0-pg16-npm-pw1.66.1"  # built from ./Dockerfile; versions pinned
+IMAGE = "factory-claude:2.1.353-opengrep2.2.0-pg16-npm-pw1.66.1-bl2.0.3"  # built from ./Dockerfile; versions pinned
 # One model per stage: stronger model plans, cheaper model codes.
 PLAN_MODEL = "claude-opus-5-5"
 BUILD_MODEL = "claude-sonnet-5-6"

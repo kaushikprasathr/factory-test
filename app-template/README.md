@@ -9,6 +9,7 @@ To start an app, copy everything in this folder, hidden files included, into the
 | `factory.toml` | Tells the factory where the tests are and which checks to run |
 | `.github/workflows/package_audit.yml` | Looks every day for packages with known security holes (OSV-Scanner) |
 | `.github/osv-scanner.toml` | Holes we accept until a date, because there is no fix yet |
+| `.github/secret-check-accepted` | Optional. Fingerprints of findings that a founder has accepted as not secret |
 | `backend/` | Python packages, and the settings for Ruff and mypy |
 | `frontend/` | React packages, and the settings for TypeScript, ESLint, Vite, Vitest and Playwright |
 

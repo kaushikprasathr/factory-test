@@ -36,7 +36,7 @@ Lean AI software factory (test). It turns a reviewed brief into a reviewed PR on
 1. Install and start Docker Desktop. Install `uv`, `gh` and Claude Code.
 2. Build the factory's image once (Claude Code 2.1.353, Python 3.12, uv, Opengrep 2.2.0 and PostgreSQL 16). It takes a few minutes and works on Apple and on Intel/AMD computers. Do it again whenever the version in the image name changes:
    ```
-   docker build -t factory-claude:2.1.353-opengrep2.2.0-pg16-npm-pw1.66.1 .
+   docker build -t factory-claude:2.1.353-opengrep2.2.0-pg16-npm-pw1.66.1-bl2.0.3 .
    ```
 3. Create a seat token with **your own** Team seat:
    ```
