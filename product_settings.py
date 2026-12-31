@@ -56,7 +56,7 @@ class Command:
 
 
 # The test runners the factory knows, and the test files each one runs.
-RUNNERS = {"pytest": (".py",), "vitest": (".test.ts", ".test.tsx")}
+RUNNERS = {"pytest": (".py",), "vitest": (".test.ts", ".test.tsx"), "playwright": (".spec.ts",)}
 
 
 @dataclass(frozen=True)

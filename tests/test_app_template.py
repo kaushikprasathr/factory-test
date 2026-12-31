@@ -25,6 +25,11 @@ app = FastAPI()
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/api/status")
+def status() -> dict[str, str]:
+    return {"status": "ready"}
 ''',
     "backend/tests/test_main.py": '''import os
 
@@ -36,6 +41,7 @@ from app.main import app
 
 def test_health() -> None:
     assert TestClient(app).get("/health").json() == {"status": "ok"}
+    assert TestClient(app).get("/api/status").status_code == 200
 
 
 def test_database() -> None:
@@ -61,6 +67,30 @@ export function Health({ load }: { load: () => Promise<string> }) {
   }, [load]);
   return <p>Status: {status}</p>;
 }
+''',
+    "frontend/index.html": '''<!doctype html>
+<html lang="en">
+  <head><title>Test app</title></head>
+  <body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body>
+</html>
+''',
+    "frontend/src/main.tsx": '''import { createRoot } from "react-dom/client";
+import { Health } from "./Health";
+
+async function load() {
+  const response = await fetch("/api/status");
+  return ((await response.json()) as { status: string }).status;
+}
+
+const root = document.getElementById("root");
+if (root) createRoot(root).render(<Health load={load} />);
+''',
+    "frontend/e2e/status.spec.ts": '''import { expect, test } from "@playwright/test";
+
+test("AC-6: the page shows the status from the API", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByText("Status: ready")).toBeVisible();
+});
 ''',
     "frontend/tests/Health.test.tsx": '''import { render, screen } from "@testing-library/react";
 import { expect, test } from "vitest";
@@ -106,8 +136,9 @@ def test_good_code_passes(app):
     test = f.run_tests(app, S)
     assert test["exit_code"] == 0, test["output"]
     assert test["tail"][0].startswith("backend: 2 passed") and test["tail"][1] == "frontend: Tests 3 passed (3)"
-    # The page's error path has no test.
-    assert f.coverage_text(app, S) == "backend/app/ 100%, frontend/src/ 90%"
+    assert test["tail"][2].startswith("browser: 1 passed")
+    # Browser tests aren't counted: main.tsx and the page's error path have no other test.
+    assert f.coverage_text(app, S) == "backend/app/ 100%, frontend/src/ 60%"
     assert not (app / "frontend/coverage").exists()
     assert failed_checks(app) == {}
 
@@ -161,7 +192,8 @@ def test_tests_written_before_the_code(app, tmp_path):
         result = f.run_new_tests(app, tmp_path, "before", list(files), S)
         assert result == {"not_loaded": ["frontend/tests/New.test.tsx"],
                           "outcomes": {"mixed.test.ts: AC-4: new function": "failed", "mixed.test.ts: AC-5: already true": "passed"}}
-        assert f.collected_cases(app, ["frontend/tests/Health.test.tsx", "backend/tests/test_main.py"], S) == 5
+        every_runner = ["frontend/tests/Health.test.tsx", "backend/tests/test_main.py", "frontend/e2e/status.spec.ts"]
+        assert f.collected_cases(app, every_runner, S) == 6
     finally:
         for path in files:
             (app / path).unlink()
@@ -194,6 +226,47 @@ def test_the_tester_must_fix_its_own_files(app):
         path.unlink()
 
 
+SPEC = 'import { expect, test } from "@playwright/test";\n\n'
+
+
+def test_only_the_browser_test_sees_that_page_and_api_do_not_fit(app, tmp_path):
+    main = app / "backend/app/main.py"
+    before = main.read_text()
+    main.write_text(before.replace('{"status": "ready"}', '{"state": "ready"}'))
+    try:
+        test = f.run_tests(app, S)
+        assert test["exit_code"] != 0
+        assert [line.split(",")[0] for line in test["tail"]][1:] == ["frontend: Tests 3 passed (3)", "browser: 1 failed"]
+        assert test["tail"][0].startswith("backend: 2 passed")
+        result = f.run_new_tests(app, tmp_path, "before", ["frontend/e2e/status.spec.ts"], S)
+        assert result == {"outcomes": {"status.spec.ts: AC-6: the page shows the status from the API": "failed"}, "not_loaded": []}
+    finally:
+        main.write_text(before)
+
+
+def test_an_app_that_does_not_start_is_not_a_failed_browser_test(app, tmp_path):
+    main = app / "backend/app/main.py"
+    before = main.read_text()
+    main.write_text("import missing_package\n")
+    try:
+        result = f.run_new_tests(app, tmp_path, "before", ["frontend/e2e/status.spec.ts"], S)
+        assert result == {"outcomes": {}, "not_loaded": ["frontend/e2e/status.spec.ts"]}
+    finally:
+        main.write_text(before)
+
+
+def test_browser_tests_that_prove_nothing_are_refused(app):
+    path = app / "frontend/e2e/bad.spec.ts"
+    path.write_text(SPEC + 'test("a", async ({ page }) => {\n  await page.goto("/");\n  await page.waitForTimeout(9);\n});\n\n'
+                    'test("b", async ({ page }) => {\n  expect(page.getByText("x")).toBeVisible();\n  await page.goto("/");\n});\n')
+    try:
+        output = f.failed_test_file_checks(app, ["frontend/e2e/bad.spec.ts"], S)["frontend_code_check"]["output"]
+        for rule in ("expect-expect", "no-wait-for-timeout", "missing-playwright-await"):
+            assert f"playwright/{rule}" in output
+    finally:
+        path.unlink()
+
+
 def test_package_files_that_do_not_match_are_reported(app):
     package = app / "frontend" / "package.json"
     before = package.read_text()
@@ -208,7 +281,7 @@ def test_package_files_that_do_not_match_are_reported(app):
 def test_agents_cannot_change_the_settings_of_the_checks():
     deny = f.stage_tools("build", S)["deny"]
     for name in ("factory.toml", "backend/ruff.toml", "backend/mypy.ini", "frontend/eslint.config.js", "frontend/tsconfig.json",
-                 "frontend/vitest.config.ts", "frontend/vitest.setup.ts"):
+                 "frontend/vitest.config.ts", "frontend/vitest.setup.ts", "frontend/playwright.config.ts"):
         assert (TEMPLATE / name).is_file()
         assert f"Edit({name})" in deny
     # package.json holds scripts an agent may change, so no check may go through them.
@@ -217,7 +290,7 @@ def test_agents_cannot_change_the_settings_of_the_checks():
 
 def test_an_agents_container_gets_the_packages(app):
     name = f"{f.CHECKS_CONTAINER}-agent"
-    out = subprocess.run(["docker", "run", "--rm", "-i", "--name", name, *f.agent_options(name, S),
+    out = subprocess.run(["docker", "run", "--rm", "--init", "-i", "--name", name, *f.agent_options(name, S),
                           "-v", f"{app}:{f.REPO_IN_CONTAINER}", f.IMAGE, "sh", "-c",
                           "cat; node frontend/node_modules/typescript/bin/tsc -p frontend && echo types ok"],
                          input="the message\n", capture_output=True, text=True)

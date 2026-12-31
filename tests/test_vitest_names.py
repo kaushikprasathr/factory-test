@@ -41,10 +41,10 @@ def test_a_file_that_cannot_load_is_not_a_failed_test():
       <testcase classname="tests/a.test.ts" name="later"><skipped/></testcase>
       <testcase classname="other/tests/a.test.ts" name="not asked for"/>
     </testsuites>"""
-    outcomes, not_loaded = f.vitest_cases(xml, SUITE, ["frontend/tests/new.test.ts", "frontend/tests/a.test.ts"])
+    outcomes, not_loaded = f.js_cases(xml, SUITE, ["frontend/tests/new.test.ts", "frontend/tests/a.test.ts"])
     assert not_loaded == ["frontend/tests/new.test.ts"]
     assert outcomes == {"a.test.ts: x > works": "passed", "a.test.ts: x > works (again)": "failed", "a.test.ts: later": "skipped"}
-    assert f.vitest_cases("", SUITE, ["frontend/tests/a.test.ts"]) == ({}, [])
+    assert f.js_cases("", SUITE, ["frontend/tests/a.test.ts"]) == ({}, [])
 
 
 def test_each_runner_gets_its_own_files():
