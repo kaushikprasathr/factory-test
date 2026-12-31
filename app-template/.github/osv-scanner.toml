@@ -1,0 +1,7 @@
+# Known security holes that we accept for now, because there is no fix yet. No agent may change this file.
+# After the date, the finding comes back. Example:
+#
+# [[IgnoredVulns]]
+# id = "GHSA-xxxx-xxxx-xxxx"
+# ignoreUntil = 2027-03-01
+# reason = "No fix yet. We don't use the unsafe function."

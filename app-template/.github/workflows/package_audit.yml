@@ -1,0 +1,29 @@
+# Checks every locked package, Python and frontend, development ones included, against the public list of known
+# security holes and malicious packages at osv.dev.
+# Daily, because a new hole can appear without any change here; and on PRs that change the packages.
+# It is separate from the factory's checks, so a new hole never blocks unrelated work.
+#
+# When it fails: update the package in its own PR. If no fix exists yet, accept the finding until a date in
+# .github/osv-scanner.toml. Exit code 1: known holes found. Any other failure: the check could not run (for example, no network).
+name: Package audit
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  pull_request:
+    paths: [backend/uv.lock, frontend/package-lock.json, .github/osv-scanner.toml, .github/workflows/package_audit.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      # OSV-Scanner v2.8.1. The digest pins the exact image. Naming the settings file means no other one counts.
+      - run: |
+          docker run --rm -v "$PWD:/src:ro" \
+            ghcr.io/google/osv-scanner@sha256:d643fe87a1690564aad3675d994a2b602b03ac8284f54ee832b2222d0c0c2612 \
+            scan source --config /src/.github/osv-scanner.toml \
+            --lockfile /src/backend/uv.lock --lockfile /src/frontend/package-lock.json

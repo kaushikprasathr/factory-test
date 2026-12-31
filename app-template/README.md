@@ -7,6 +7,8 @@ To start an app, copy everything in this folder, hidden files included, into the
 | File | What it is |
 |---|---|
 | `factory.toml` | Tells the factory where the tests are and which checks to run |
+| `.github/workflows/package_audit.yml` | Looks every day for packages with known security holes (OSV-Scanner) |
+| `.github/osv-scanner.toml` | Holes we accept until a date, because there is no fix yet |
 | `backend/` | Python packages, and the settings for Ruff and mypy |
 | `frontend/` | React packages, and the settings for TypeScript, ESLint, Vite, Vitest and Playwright |
 
@@ -19,4 +21,4 @@ Good to know:
 - **Types in test files aren't checked,** because tests are written before the code they use exists.
 - **The settings of the checks are protected:** an agent can't change them. A founder changes them in a normal pull request.
 
-Not here yet: security rules, the GitHub checks, and the rules for agents (`AGENTS.md`).
+Not here yet: security rules, the GitHub checks that run the tests, and the rules for agents (`AGENTS.md`).

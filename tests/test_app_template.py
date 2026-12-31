@@ -279,6 +279,7 @@ def test_package_files_that_do_not_match_are_reported(app):
 
 
 def test_agents_cannot_change_the_settings_of_the_checks():
+    assert S.is_protected(".github/osv-scanner.toml") and S.is_protected(".github/workflows/package_audit.yml")
     deny = f.stage_tools("build", S)["deny"]
     for name in ("factory.toml", "backend/ruff.toml", "backend/mypy.ini", "frontend/eslint.config.js", "frontend/tsconfig.json",
                  "frontend/vitest.config.ts", "frontend/vitest.setup.ts", "frontend/playwright.config.ts"):
