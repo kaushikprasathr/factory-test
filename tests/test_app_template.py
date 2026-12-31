@@ -115,6 +115,7 @@ def app(tmp_path_factory):
     repo = tmp_path_factory.mktemp("app") / "repo"
     shutil.copytree(TEMPLATE, repo, ignore=shutil.ignore_patterns("node_modules", ".venv"))
     write(repo, GOOD)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)  # secret-check looks at what git would commit
     # On Linux the container's user may have another ID than this one.
     subprocess.run(["chmod", "-R", "a+rwX", str(repo)], check=True)
     f.start_checks(repo, S)
@@ -159,6 +160,8 @@ def test_good_code_passes(app):
                  "frontend_code_check", "no-floating-promises", id="second-eslint-settings-have-no-effect"),
     pytest.param({"backend/app/a.py": "import os\n", "backend/app/ruff.toml": 'lint.select = ["E9"]\n'},
                  "code_check", "F401", id="second-ruff-settings-have-no-effect"),
+    pytest.param({"frontend/src/a.ts": "export const key = \"sb_secret_" + "Zk3vQ9xLr7TnB2mWc8Yd4\";\n"}, "secret_check",
+                 "supabase-secret-key", id="leaked-secret"),
     pytest.param({"backend/app/a.py": "def a() -> str:\n    return 1\n"}, "type_check", "return-value", id="wrong-python-type"),
 ])
 def test_planted_mistakes_are_caught(app, files, check, message):

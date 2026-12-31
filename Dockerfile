@@ -14,6 +14,18 @@ RUN case "$TARGETARCH" in \
  && curl -fsSL --retry 3 -o /opengrep "https://github.com/opengrep/opengrep/releases/download/v2.2.0/$file" \
  && echo "$sha  /opengrep" | sha256sum -c -
 
+# Betterleaks, which finds leaked secrets. The successor of Gitleaks, by the same author.
+FROM node:22-bookworm-slim AS betterleaks
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates
+ARG TARGETARCH
+RUN case "$TARGETARCH" in \
+      arm64) arch=arm64 sha=8790663ed57553f56aa8b750773c745fc900a5bf88055a224317fea37f096927 ;; \
+      amd64) arch=x64 sha=08300905d9c526a19712779ba05084a734ed9fdcc633da72a8ec4a708a6ba2ac ;; \
+      *) echo "No Betterleaks for $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL --retry 3 -o /b.tgz "https://github.com/betterleaks/betterleaks/releases/download/v2.0.3/betterleaks_2.0.3_linux_$arch.tar.gz" \
+ && echo "$sha  /b.tgz" | sha256sum -c - && tar xzf /b.tgz -C / betterleaks
+
 FROM node:22-bookworm-slim
 
 RUN apt-get update \
@@ -48,7 +60,9 @@ RUN npm install -g @anthropic-ai/claude-code@2.1.353 && npm cache clean --force
 COPY --from=opengrep --chown=node:node --chmod=755 /opengrep /home/node/.cache/opengrep/2.2.0/opengrep
 RUN chown node:node /home/node/.cache /home/node/.cache/opengrep /home/node/.cache/opengrep/2.2.0
 
-COPY --chmod=755 docker/factory-entry docker/reset-db /usr/local/bin/
+COPY --from=betterleaks --chmod=755 /betterleaks /usr/local/bin/
+COPY --chmod=644 docker/betterleaks.toml /etc/betterleaks.toml
+COPY --chmod=755 docker/factory-entry docker/reset-db docker/secret-check /usr/local/bin/
 
 USER node
 # npm packages may not run their own install scripts: that is how most harmful packages do their damage.
