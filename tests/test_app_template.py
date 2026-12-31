@@ -299,3 +299,30 @@ def test_an_agents_container_gets_the_packages(app):
                           "cat; node frontend/node_modules/typescript/bin/tsc -p frontend && echo types ok"],
                          input="the message\n", capture_output=True, text=True)
     assert out.stdout == "the message\ntypes ok\n", out.stderr
+
+
+def run_checks():
+    return subprocess.run(["docker", "exec", f.CHECKS_CONTAINER, "python3", "scripts/run_checks.py"], capture_output=True, text=True)
+
+
+def test_what_github_runs(app):
+    """scripts/run_checks.py runs everything in factory.toml, goes on after a failure, and names what failed."""
+    good = run_checks()
+    assert good.returncode == 0, good.stdout[-3000:] + good.stderr[-2000:]
+    assert good.stdout.count("passed: ") == len(S.checks) + len(S.suites)
+    write(app, {"backend/app/bad.py": "import os\n", "frontend/src/bad.ts": 'export const n: number = "x";\n'})
+    bad = run_checks()
+    assert bad.returncode == 1
+    assert "::error::Failed: Backend code (Ruff), Frontend types (TypeScript)\n" in bad.stdout
+    assert "passed: Tests: browser" in bad.stdout
+
+
+def test_github_checks_a_repo_without_an_app(app):
+    for folder in ("backend/app", "frontend/src"):
+        (app / folder).rename(app / f"{folder}-away")
+    try:
+        out = run_checks()
+    finally:
+        for folder in ("backend/app", "frontend/src"):
+            (app / f"{folder}-away").rename(app / folder)
+    assert out.returncode == 0 and "no app code yet" in out.stdout and out.stdout.count("passed: ") == 1, out.stdout
