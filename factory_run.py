@@ -1278,7 +1278,7 @@ def open_pr(repo: Path, record: dict, plan: str, s: Settings) -> None:
     p, b = record["plan_stage"], record["build_stage"]
     t_stage, t = record.get("test_stage", {}), record.get("tests", {})
     body = (
-        f"Built by the factory (Claude Code on a Team seat) from `{record['brief']}`.\n\n"
+        f"Built by the factory from `{record['brief']}`.\n\n"
         "| | |\n|---|---|\n"
         f"| Factory run | `{record['run_id']}` |\n"
         f"| Factory commit | `{record['factory_commit'][:7]}` |\n"

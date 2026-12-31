@@ -5,6 +5,7 @@ tests = ["backend/tests/**", "frontend/tests/**", "frontend/e2e/**"]
 # Agents may not weaken the checks they have to pass.
 protected = [
   ".github/**",
+  "scripts/**",
   "backend/ruff.toml",
   "backend/mypy.ini",
   "frontend/eslint.config.js",
@@ -72,6 +73,13 @@ key = "type_check"
 label = "Backend types (mypy)"
 command = "uv run --directory backend mypy --config-file mypy.ini"
 advice = "fix the types, don't hide an error with `# type: ignore`, `Any` or `cast`"
+
+[[checks]]
+key = "database_check"
+label = "Database changes (Alembic on PostgreSQL)"
+command = "uv run --directory backend python ../scripts/db_check.py"
+advice = "every change needs an undo that brings back the old structure exactly. Never edit a change that is already on main"
+cannot_run = [2]
 
 [[checks]]
 key = "frontend_type_check"
