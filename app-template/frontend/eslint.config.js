@@ -1,6 +1,7 @@
 import react from "@eslint-react/eslint-plugin";
 import js from "@eslint/js";
 import a11y from "eslint-plugin-jsx-a11y";
+import playwright from "eslint-plugin-playwright";
 import hooks from "eslint-plugin-react-hooks";
 import tseslint from "typescript-eslint";
 
@@ -8,7 +9,7 @@ export default tseslint.config(
   // Paths start at the folder ESLint runs in: the repo root in the factory, frontend/ in most editors.
   // Exact names on purpose: with a pattern, any file could skip the check by its name.
   { ignores: ["", "frontend/"].flatMap((at) => [`${at}dist/**`, `${at}eslint.config.js`, `${at}vite.config.ts`,
-    `${at}vitest.config.ts`, `${at}vitest.setup.ts`]) },
+    `${at}playwright.config.ts`, `${at}vitest.config.ts`, `${at}vitest.setup.ts`]) },
   js.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked, // needs type information; finds forgotten awaits, for example
   hooks.configs.flat.recommended,
@@ -26,5 +27,16 @@ export default tseslint.config(
     },
   },
   // Tests are written before the code they import exists, so rules that need its types can't work there.
-  { files: ["tests/**", "frontend/tests/**"], ...tseslint.configs.disableTypeChecked },
+  { files: ["tests/**", "frontend/tests/**", "e2e/**", "frontend/e2e/**"], ...tseslint.configs.disableTypeChecked },
+  {
+    ...playwright.configs["flat/recommended"],
+    files: ["e2e/**", "frontend/e2e/**"],
+    rules: {
+      ...playwright.configs["flat/recommended"].rules,
+      "playwright/expect-expect": "error", // a test without expect() checks nothing
+      "playwright/no-wait-for-timeout": "error", // waiting a fixed time makes tests slow, and fail at random
+      "react-hooks/rules-of-hooks": "off", // Playwright has a function called "use" that isn't a React hook
+      "@eslint-react/rules-of-hooks": "off",
+    },
+  },
 );

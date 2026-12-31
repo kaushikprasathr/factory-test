@@ -1,13 +1,14 @@
 # How the factory works on this app. The format is described in the factory's README.
 # The factory reads this file from main only, and no agent may change it.
 
-tests = ["backend/tests/**", "frontend/tests/**"]
+tests = ["backend/tests/**", "frontend/tests/**", "frontend/e2e/**"]
 # Agents may not weaken the checks they have to pass.
 protected = [
   ".github/**",
   "backend/ruff.toml",
   "backend/mypy.ini",
   "frontend/eslint.config.js",
+  "frontend/playwright.config.ts",
   "frontend/tsconfig.json",
   "frontend/vitest.config.ts",
   "frontend/vitest.setup.ts",
@@ -23,6 +24,7 @@ builder_commands = [
   "node frontend/node_modules/typescript/bin/tsc",
   "node frontend/node_modules/eslint/bin/eslint.js",
   "node frontend/node_modules/vitest/vitest.mjs run",
+  "node frontend/node_modules/@playwright/test/cli.js test",
 ]
 
 [[suites]]
@@ -38,6 +40,13 @@ runner = "vitest"
 command = "node frontend/node_modules/vitest/vitest.mjs run --root frontend --config vitest.config.ts"
 folder = "frontend"
 coverage = "src"
+
+# The whole app in a real browser: page, API and database together.
+[[suites]]
+name = "browser"
+runner = "playwright"
+command = "node frontend/node_modules/@playwright/test/cli.js test -c frontend/playwright.config.ts"
+folder = "frontend"
 
 [[checks]]
 key = "code_check"

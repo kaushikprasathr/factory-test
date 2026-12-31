@@ -41,7 +41,7 @@ HERE = Path(__file__).resolve().parent
 RUNS = HERE / "runs"
 # Factory GitHub identity lives in its own gh config dir, separate from other accounts.
 GH_CONFIG_DIR = Path(os.environ.get("FACTORY_GH_CONFIG_DIR", Path.home() / ".config" / "gh-factory"))
-IMAGE = "factory-claude:2.1.353-opengrep2.2.0-pg16-npm"  # built from ./Dockerfile; versions pinned
+IMAGE = "factory-claude:2.1.353-opengrep2.2.0-pg16-npm-pw1.66.1"  # built from ./Dockerfile; versions pinned
 # One model per stage: stronger model plans, cheaper model codes.
 PLAN_MODEL = "claude-opus-5-5"
 BUILD_MODEL = "claude-sonnet-5-6"
@@ -113,9 +113,13 @@ def database_note(s: Settings) -> str:
 
 def naming_rule(s: Settings, prefix: str) -> str:
     """How the tester names a test, for each runner: `prefix` is "acN" or "fix"."""
-    rules = {"pytest": f"test_{prefix}_<what>", "vitest": f'test("{prefix.replace("ac", "AC-")}: <what>", ...)'}
-    used = [r for r in rules if any(x.runner == r for x in s.suites)]
-    return " or ".join(f"{rules[r]}" + (f" ({r})" if len(used) > 1 else "") for r in used)
+    title = f'test("{prefix.replace("ac", "AC-")}: <what>", ...)'
+    rules = {"pytest": f"test_{prefix}_<what>", "vitest": title, "playwright": title}
+    runners: dict[str, list[str]] = {}  # rule -> the runners it is for
+    for suite in s.suites:
+        runners.setdefault(rules[suite.runner], []).append(suite.runner)
+    return " or ".join(rule + (f" ({', '.join(dict.fromkeys(names))})" if len(runners) > 1 else "")
+                       for rule, names in runners.items())
 
 
 def runner_notes(s: Settings) -> str:
@@ -128,6 +132,10 @@ def runner_notes(s: Settings) -> str:
         notes += ("- Test a screen the way a person uses it: find things by role, label or text with Testing Library, and act "
                   "with user-event. Name these files `*.test.tsx` or `*.test.ts`; other files don't run. Write each title "
                   "as plain text inside `test(...)`. Don't use snapshots.\n")
+    if "playwright" in used:
+        notes += ("- Browser tests (Playwright, `*.spec.ts`) open the real app, with its API and database. They are slow, so "
+                  "write only a few: one for the main path of the brief, and one for each criterion that no smaller test "
+                  "can show. All of them share one database in a run, so give each test its own data. Never wait a fixed time.\n")
     return notes
 
 
@@ -948,6 +956,8 @@ def run_tests(repo: Path, s: Settings) -> dict:
         lines = proc.stdout.strip().splitlines()
         if suite.runner == "vitest":  # its last line is the duration
             lines = [" ".join(x.split()) for x in lines if re.match(r"\s*Tests\s", x)]
+        elif suite.runner == "playwright":  # one line per outcome, with the names of the failed tests in between
+            lines = [", ".join(x.strip() for x in lines if re.match(r"\s*\d+ (passed|failed|skipped|did not run)", x)) or "did not start"]
         tail += [label + line for line in lines[-1:]]
         if proc.returncode != 0:
             exit_code = exit_code or proc.returncode
@@ -957,6 +967,9 @@ def run_tests(repo: Path, s: Settings) -> dict:
 
 def test_report(repo: Path, suite: product_settings.Suite, files: list[str], s: Settings) -> tuple[int, str]:
     """Run these files. The exit code, and the report in JUnit's XML format ("" if the runner wrote none)."""
+    if suite.runner == "playwright":  # it prints the report
+        proc = in_checks(repo, suite.command.host("--reporter=junit", *map(suite.command.relative, files)), s)
+        return proc.returncode, proc.stdout if proc.stdout.lstrip().startswith("<testsuites") else ""
     path = f"/tmp/factory-{uuid.uuid4().hex}.xml"  # inside the checks container; new for every run
     options = {"pytest": [f"--junitxml={path}"],
                "vitest": ["--reporter=default", "--reporter=junit", f"--outputFile.junit={path}"]}[suite.runner]
@@ -965,7 +978,7 @@ def test_report(repo: Path, suite: product_settings.Suite, files: list[str], s: 
     return proc.returncode, xml.stdout if xml.returncode == 0 else ""
 
 
-def vitest_cases(xml: str, suite: product_settings.Suite, files: list[str]) -> tuple[dict[str, str], list[str]]:
+def js_cases(xml: str, suite: product_settings.Suite, files: list[str]) -> tuple[dict[str, str], list[str]]:
     """Outcome of every test case, and the files that could not be loaded.
 
     Vitest reports a file it can't load (e.g. it imports code that doesn't exist yet) as one failed test that is named
@@ -976,7 +989,7 @@ def vitest_cases(xml: str, suite: product_settings.Suite, files: list[str]) -> t
     outcomes, not_loaded = {}, []
     for case in ET.fromstring(xml).iter("testcase") if xml else ():
         path, name = case.get("classname", ""), case.get("name", "")
-        if path not in by_path:  # vitest also runs files whose path only contains the given one
+        if path not in by_path:  # both also run files whose path only contains the given one
             continue
         if name == path:
             not_loaded.append(by_path[path])
@@ -1002,8 +1015,8 @@ def run_new_tests(repo: Path, run_dir: Path, name: str, files: list[str], s: Set
         exit_code, xml = test_report(repo, suite, mine, s)
         if xml:
             (run_dir / f"{name}-{i}.xml").write_text(xml)
-        if suite.runner == "vitest":
-            found, bad = vitest_cases(xml, suite, mine)
+        if suite.runner != "pytest":
+            found, bad = js_cases(xml, suite, mine)
             not_loaded += bad or (mine if not found and exit_code != 0 else [])
             outcomes |= found
             continue
@@ -1020,20 +1033,20 @@ def run_new_tests(repo: Path, run_dir: Path, name: str, files: list[str], s: Set
     return {"outcomes": outcomes, "not_loaded": not_loaded}
 
 
-# The title of a vitest test: test("title", ...), test.skip("title", ...) or test.each([...])("title", ...).
-VITEST_TITLE = re.compile(r"""^\s*(?:test|it)(?:\.\w+)*\s*(?:\(\s*\[.*?\](?:\s*as\s+const)?\s*,?\s*\)\s*)?\(\s*(["'`])(.*?)(?<!\\)\1""",
+# The title of a vitest or playwright test: test("title", ...), test.skip("title", ...) or test.each([...])("title", ...).
+JS_TITLE = re.compile(r"""^\s*(?:test|it)(?:\.(?!describe|step)\w+)*\s*(?:\(\s*\[.*?\](?:\s*as\s+const)?\s*,?\s*\)\s*)?\(\s*(["'`])(.*?)(?<!\\)\1""",
                           re.M | re.S)
 
 
 def test_names(repo: Path, files: list[str]) -> list[str]:
-    """Names of the tests written in these files: Python functions, or "<file>: <title>" for vitest."""
+    """Names of the tests written in these files: Python functions, or "<file>: <title>" for vitest and playwright."""
     names = set()
     for f in files:
         text = (repo / f).read_text()
         if f.endswith(".py"):
             names |= set(re.findall(r"^\s*(?:async\s+)?def (test_\w+)", text, re.M))
         else:
-            names |= {f"{Path(f).name}: {title}" for _, title in VITEST_TITLE.findall(text)}
+            names |= {f"{Path(f).name}: {title}" for _, title in JS_TITLE.findall(text)}
     return sorted(names)
 
 
@@ -1054,7 +1067,11 @@ def collected_cases(repo: Path, files: list[str], s: Settings) -> int | None:
         if not mine:
             continue
         if suite.runner == "vitest":  # its own listing doesn't count parametrised cases, so run them
-            count = len(vitest_cases(test_report(repo, suite, mine, s)[1], suite, mine)[0])
+            count = len(js_cases(test_report(repo, suite, mine, s)[1], suite, mine)[0])
+        elif suite.runner == "playwright":
+            proc = in_checks(repo, suite.command.host("--list", *map(suite.command.relative, mine)), s)
+            m = re.search(r"^Total: (\d+) tests?", proc.stdout, re.M)
+            count = int(m.group(1)) if m else 0
         else:
             proc = in_checks(repo, suite.command.host("--collect-only", *map(suite.command.relative, mine)), s)
             m = re.search(r"(\d+) tests? collected", proc.stdout)

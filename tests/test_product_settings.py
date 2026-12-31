@@ -51,7 +51,7 @@ def test_patterns(path, pattern, expected):
     ('["backend/tests/**"]', '["../x/**"]', "inside the repo"),
     ('["backend/tests/**"]', '["a/**", "b/{x,y}"]', "wildcards"),
     ('["backend/tests/**"]', "[]", "is required"),
-    ('runner = "pytest"', 'runner = "jest"', 'must be one of pytest, vitest'),
+    ('runner = "pytest"', 'runner = "jest"', 'must be one of pytest, vitest, playwright'),
     ("pytest -q", "pytest -q; rm x", "one plain command"),
     ('builder_commands = ["uv run"]', 'builder_commands = ["npm run"]', "couldn't run it"),
     ('key = "docs_check"', 'key = "code_check"', "different from each other"),

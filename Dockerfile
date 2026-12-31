@@ -1,5 +1,5 @@
-# Sandbox for the factory's agents, and for the host's own tests and checks: Claude Code CLI, Python/uv, Opengrep
-# and PostgreSQL. Only the product repo is mounted at run time. No GitHub token, no host home directory.
+# Sandbox for the factory's agents, and for the host's own tests and checks: Claude Code CLI, Python/uv, Opengrep,
+# PostgreSQL and a browser. Only the product repo is mounted at run time. No GitHub token, no host home directory.
 
 # Opengrep, for the product repo's security check. The version and SHA-256 must match OPENGREP_VERSION and
 # OPENGREP_FILES in the product's scripts/security_check.py; if they don't, the check downloads its own (170 MB per run).
@@ -34,6 +34,13 @@ RUN apt-get update \
 ENV PATH=/usr/lib/postgresql/16/bin:$PATH PGDATA=/home/node/pgdata
 
 COPY --from=ghcr.io/astral-sh/uv:0.9 /uv /uvx /usr/local/bin/
+
+# The browser for Playwright tests (Chromium without a window). The version must match @playwright/test in the product's
+# package.json: each version of Playwright works only with its own browser.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/browsers
+# Two steps, so a failed download of the browser (130 MB) doesn't repeat the first one.
+RUN npx --yes playwright@1.66.1 install-deps chromium && rm -rf /var/lib/apt/lists/* /root/.npm
+RUN npx --yes playwright@1.66.1 install --only-shell chromium && rm -rf /root/.npm
 
 # Pinned to the version tested on the host; bump deliberately.
 RUN npm install -g @anthropic-ai/claude-code@2.1.353 && npm cache clean --force
