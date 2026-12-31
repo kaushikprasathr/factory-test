@@ -9,6 +9,7 @@ protected = [
   "briefs/**",
   "docs/decisions/**",
   "scripts/**",
+  "security/**",
   "backend/ruff.toml",
   "backend/mypy.ini",
   "frontend/eslint.config.js",
@@ -26,6 +27,7 @@ builder_commands = [
   "uv add --directory backend",
   "npm --prefix frontend install",
   "secret-check",
+  "python3 scripts/security_check.py",
   "node frontend/node_modules/typescript/bin/tsc",
   "node frontend/node_modules/eslint/bin/eslint.js",
   "node frontend/node_modules/vitest/vitest.mjs run",
@@ -76,6 +78,20 @@ key = "type_check"
 label = "Backend types (mypy)"
 command = "uv run --directory backend mypy --config-file mypy.ini"
 advice = "fix the types, don't hide an error with `# type: ignore`, `Any` or `cast`"
+
+[[checks]]
+key = "security_check"
+label = "Security rules (Opengrep, Semgrep)"
+command = "python3 scripts/security_check.py"
+advice = "fix the code; comments that switch a rule off have no effect here"
+cannot_run = [2]
+
+[[checks]]
+key = "api_check"
+label = "API and its description (Schemathesis)"
+command = "uv run --directory backend python ../scripts/api_check.py"
+advice = "describe every status code an endpoint can return with `response_model=` and `responses=`. If there is a sign-in, keep backend/api_check_login.py working"
+cannot_run = [2]
 
 [[checks]]
 key = "database_check"

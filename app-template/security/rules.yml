@@ -1,0 +1,162 @@
+# Our own security rules, in Semgrep's format. Opengrep runs them (scripts/security_check.py), because it follows a value
+# into helper functions and other files. Each rule needs bad and good examples in rules.py or rules.tsx.
+rules:
+  - id: table-without-tenant
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This table has no required tenant_id. Write `tenant_id: Mapped[...] = mapped_column(ForeignKey(...))` in the class
+      itself, not in a shared base class. If a decision in docs/decisions/ says all tenants share the table, a founder adds
+      its name to this rule in security/rules.yml.
+    patterns:
+      - pattern: |
+          class $C(...):
+              ...
+              __tablename__ = "$T"
+              ...
+      - pattern-not: |
+          class $C(...):
+              ...
+              tenant_id: Mapped[$X] = mapped_column(..., ForeignKey(...), ...)
+              ...
+      # Shared tables. The tenants table itself is always one.
+      - metavariable-regex:
+          metavariable: $T
+          regex: ^(?!(tenants)$)
+  - id: tenant-optional
+    languages: [python]
+    severity: ERROR
+    message: tenant_id must be required. A row without a tenant belongs to nobody, or to everybody.
+    pattern-either:
+      - pattern: "tenant_id: Mapped[$X | None] = mapped_column(...)"
+      - pattern: "tenant_id: Mapped[Optional[$X]] = mapped_column(...)"
+      - pattern: "tenant_id: $X = mapped_column(..., nullable=True, ...)"
+  - id: tenant-from-caller
+    languages: [python]
+    severity: ERROR
+    message: >-
+      The caller chooses the tenant here. Take the tenant from the signed-in user, never from the address, the body or a
+      header.
+    pattern-either:
+      - patterns:
+          - pattern: |
+              @$R.$M("...", ...)
+              def $F(..., tenant_id: $X, ...): ...
+          - pattern-not: |
+              @$R.$M("...", ...)
+              def $F(..., tenant_id: $X = Depends(...), ...): ...
+          - pattern-not: |
+              @$R.$M("...", ...)
+              def $F(..., tenant_id: $X = Security(...), ...): ...
+          # Only plain types: FastAPI fills those from the request. A name such as `Tenant` can stand for a sign-in check.
+          - metavariable-regex: {metavariable: $X, regex: "^(int|str|UUID|uuid[.]UUID)( *[|] *None)?$"}
+          - metavariable-regex: {metavariable: $M, regex: ^(get|post|put|patch|delete|api_route)$}
+      - patterns:
+          - pattern: |
+              def $F(..., $P: $X = $SOURCE(...), ...): ...
+          - metavariable-regex: {metavariable: $P, regex: (?i)^(x_)?tenant(_?id)?$}
+          - metavariable-regex: {metavariable: $SOURCE, regex: ^(Header|Query|Path|Body|Cookie|Form)$}
+      - patterns:
+          - pattern: |
+              def $F(..., $P: Annotated[$X, $SOURCE(...)], ...): ...
+          - metavariable-regex: {metavariable: $P, regex: (?i)^(x_)?tenant(_?id)?$}
+          - metavariable-regex: {metavariable: $SOURCE, regex: ^(Header|Query|Path|Body|Cookie|Form)$}
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.headers["$KEY"]
+              - pattern: $REQ.headers.get("$KEY", ...)
+              - pattern: $REQ.query_params["$KEY"]
+              - pattern: $REQ.query_params.get("$KEY", ...)
+              - pattern: $REQ.cookies["$KEY"]
+              - pattern: $REQ.cookies.get("$KEY", ...)
+          - metavariable-regex: {metavariable: $KEY, regex: (?i).*tenant.*}
+  - id: caller-value-in-dangerous-place
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A value from the caller reaches a place where it can do harm: an address that the server opens, a redirect, a file
+      path or raw HTML. Choose from a fixed list in the code instead, and return data as JSON.
+    mode: taint
+    options:
+      interfile: true  # follow the value into other files too
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: |
+                  @$R.$M("...", ...)
+                  def $F(..., $P: $X, ...): ...
+              - pattern: |
+                  @$R.$M("...", ...)
+                  def $F(..., $P: $X = $D, ...): ...
+              - pattern: |
+                  @$R.$M("...", ...)
+                  async def $F(..., $P: $X, ...): ...
+          - pattern-not: |
+              @$R.$M("...", ...)
+              def $F(..., $P: Annotated[$X, Depends(...)], ...): ...
+          - pattern-not: |
+              @$R.$M("...", ...)
+              def $F(..., $P: $X = Depends(...), ...): ...
+          - metavariable-regex: {metavariable: $M, regex: ^(get|post|put|patch|delete|api_route)$}
+          # By these names, a value comes from our own code (a dependency), not from the caller.
+          - metavariable-regex: {metavariable: $P, regex: "^(?!(settings|config|session|db|tenant|tenant_id|user|caller|current_.*)$)"}
+          - focus-metavariable: $P
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: httpx.$CALL($URL, ...)
+              - pattern: requests.$CALL($URL, ...)
+              - pattern: urllib.request.urlopen($URL, ...)
+              - pattern: RedirectResponse($URL, ...)
+              - pattern: RedirectResponse(..., url=$URL, ...)
+              - pattern: FileResponse($URL, ...)
+              - pattern: FileResponse(..., path=$URL, ...)
+              - pattern: HTMLResponse($URL, ...)
+              - pattern: HTMLResponse(..., content=$URL, ...)
+              - pattern: open($URL, ...)
+          - focus-metavariable: $URL
+    pattern-sanitizers:
+      - pattern: int(...)
+      - pattern: uuid.UUID(...)
+      - pattern: $LIST[...]
+      - patterns:  # a fixed list, whose name is in capitals
+          - pattern: $LIST.get(...)
+          - metavariable-regex: {metavariable: $LIST, regex: "^[A-Z_]+$"}
+  - id: debug-on
+    languages: [python]
+    severity: ERROR
+    message: Debug mode shows code and settings to anyone who causes an error.
+    pattern: FastAPI(..., debug=True, ...)
+  - id: login-in-browser-storage
+    languages: [typescript]
+    severity: ERROR
+    message: >-
+      Any script on the page can read this storage. Keep the sign-in in an HttpOnly cookie that the backend sets.
+    patterns:
+      - pattern-either:
+          - pattern: localStorage.setItem($KEY, ...)
+          - pattern: sessionStorage.setItem($KEY, ...)
+          - pattern: window.localStorage.setItem($KEY, ...)
+          - pattern: window.sessionStorage.setItem($KEY, ...)
+      - metavariable-regex: {metavariable: $KEY, regex: (?i).*(token|jwt|session|auth|password|secret).*}
+  - id: raw-html
+    languages: [typescript]
+    severity: ERROR
+    message: Raw HTML can run a stranger's script. Let React show the text.
+    pattern-either:
+      - pattern: $E.innerHTML = $X
+      - pattern: $E.outerHTML = $X
+      - pattern: $E.insertAdjacentHTML(...)
+      - pattern: document.write(...)
+  - id: message-without-origin
+    languages: [typescript]
+    severity: ERROR
+    message: Any website can send this message. Compare event.origin with the expected address first.
+    patterns:
+      - pattern-either:
+          - pattern: window.addEventListener("message", ($EV) => { $...BODY })
+          - pattern: 'window.addEventListener("message", ($EV: $TYPE) => { $...BODY })'
+      - pattern-not: |
+          window.addEventListener("message", ($EV) => { ... if (<... $EV.origin ...>) { ... } ... })
+      - pattern-not: |
+          window.addEventListener("message", ($EV: $TYPE) => { ... if (<... $EV.origin ...>) { ... } ... })

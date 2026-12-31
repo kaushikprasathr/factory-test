@@ -22,7 +22,7 @@ Read this first on every run. Only a founder changes this file, in a pull reques
 
 ## Tenants (customers)
 A tenant is one customer organisation. One tenant must never see or change another tenant's data.
-- Every table has a required `tenant_id` with a foreign key to the tenants table. Only the tenants table itself, and
+- Every table has a required `tenant_id` with a foreign key to the tenants table, written in the class itself. Only the tenants table itself, and
   tables a decision in `docs/decisions/` names as shared, don't.
 - Every query on such a table filters by the caller's tenant, in reads, updates and deletes alike.
 - The tenant comes from the signed-in caller. Never take it from the address, the body or a header the caller can choose.
@@ -32,11 +32,16 @@ A tenant is one customer organisation. One tenant must never see or change anoth
 ## Roles
 - Every endpoint checks that the caller is signed in and has a role that allows the action. The check runs in the
   backend; hiding a button is not a check. Not signed in: 401. Wrong role: 403.
-- Only endpoints that a brief calls public are open. `GET /health` is one, and it returns no data.
+- Only endpoints that a brief calls public are open. `GET /health` is one, and it returns no data. Name each other one in
+  `backend/public_endpoints.txt`, one per line, such as `POST /api/sign-in`. The API check wants a 401 from all the rest.
+- With the first sign-in, write `backend/api_check_login.py`: a function `headers() -> dict[str, str]` that creates a tenant
+  and a user in the test database and returns the headers of a signed-in request. The API check uses it.
 
 ## Data and secrets
 - Settings and secrets come from environment variables (`pydantic-settings`). Never write one in the code.
 - Never log or return secrets, personal data or a raw error from the database.
+- The API's description names every status code an endpoint can return, errors included. FastAPI itself answers 400 to a body
+  that isn't JSON, so an endpoint with a body describes that too.
 - Send values to the database as parameters. Never put them into SQL text.
 
 ## Database changes

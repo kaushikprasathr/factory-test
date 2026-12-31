@@ -82,3 +82,15 @@ def test_settings_come_from_main_not_from_the_pr(fix):
     f.git(fix.repo, "add", "-A")
     f.git(fix.repo, "commit", "-qm", "weaker settings")
     assert fix.go([GOOD_TEST], [LINT, LINT]) == ("code_check_failed", ["fixtest", "fix", "fix"], False)
+
+
+@pytest.mark.parametrize("workflow, command", [("code_review.yml", "/code-review"), ("claude_review.yml", "/claude-review")])
+def test_the_review_is_asked_for_by_the_name_the_product_uses(tmp_path, monkeypatch, workflow, command):
+    (tmp_path / ".github/workflows").mkdir(parents=True)
+    (tmp_path / ".github/workflows" / workflow).write_text("")
+    sent = []
+    monkeypatch.setattr(f.subprocess, "run", lambda words, **_: sent.append(words[-1]))
+    record = {"round": 1, "run_id": "r", "approval": {"by": "x"}, "fixed": [], "chosen": [], "threads_resolved": [],
+              "tests": {"files": []}, "fixer_changed_tests": False, "host_tests": {"tail": []}, "pr": 1}
+    f.post_fix_comment(tmp_path, record, f.product_settings.built_in())
+    assert sent[-1] == command

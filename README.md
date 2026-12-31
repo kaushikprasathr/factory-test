@@ -21,15 +21,15 @@ Lean AI software factory (test). It turns a reviewed brief into a reviewed PR on
    - **One retry:** if ruff, mypy, the security check or the tests fail, the factory sends the exact output back to the same agent, once, with the same limits. If it still fails, the run stops and no PR opens. An agent that broke its limits (for example the builder changed `tests/`) gets no retry.
    - **Build again:** after a stopped build, look at what went wrong, then run the same `build --run <id>` command. It uses the same approved plan on a fresh branch (`factory/<id>-2`); the old attempt stays on its local branch and in the run record.
    - The host runs the full suite and coverage, commits the code, pushes `factory/<id>` and opens a PR (two commits: tests, then code).
-5. **Review and merge:** CI and Claude review (`claude_review.yml` in the product repo) run on the PR. A human merges.
+5. **Review and merge:** CI and the AI code review (`code_review.yml` in the product repo) run on the PR. A human merges.
 6. **Fix (when review or CI finds problems):**
    ```
    uv run factory_run.py fix --repo ../provenant-test --pr <N>
    ```
-   - The factory lists the open findings: unresolved Claude review comments, failed CI checks (with the end of their log), and `/fix …` notes from the owner, members or collaborators added since the last push. **You choose which to fix.** Your choice is recorded as the approval.
+   - The factory lists the open findings: unresolved code review comments, failed CI checks (with the end of their log), and `/fix …` notes from the owner, members or collaborators added since the last push. **You choose which to fix.** Your choice is recorded as the approval.
    - **Tester first:** it changes or adds tests for the chosen findings. A code problem gets a regression test that fails now. Findings about formatting, stray edits or missing documents get no test. It may write only under `tests/`; the host commits the test changes first.
    - **Fixer next:** it changes the code until all tests pass. It may **not** change `tests/`. If it thinks a test is missing or wrong, it only proposes it; the proposals are posted on the PR for the next round.
-   - The host runs the full suite and pushes to the same branch. Commits carry `Factory-Run`, `Fix-Round` and `Approved-By` trailers. Then it closes the review threads the fixer reports as fixed, so the next round doesn't list them again, and posts a round summary and `/claude-review`. If a problem remains, the reviewer opens a new thread.
+   - The host runs the full suite and pushes to the same branch. Commits carry `Factory-Run`, `Fix-Round` and `Approved-By` trailers. Then it closes the review threads the fixer reports as fixed, so the next round doesn't list them again, and posts a round summary and `/code-review`. If a problem remains, the reviewer opens a new thread.
    - At most **2 fix rounds** per PR; after that a human takes over. If the tests fail or the fixer touched `tests/`, nothing is pushed.
 
 ## Setup (each developer)
