@@ -1319,11 +1319,12 @@ def open_pr(repo: Path, record: dict, plan: str, s: Settings) -> None:
 
 
 # ----------------------------------------------------------------------------- fix
-# A fix round on an open PR: the founder picks findings (Claude review comments, failed CI checks,
+# A fix round on an open PR: the founder picks findings (code review comments, failed CI checks,
 # "/fix" notes), the TESTER changes or adds tests for them (committed first), the FIXER changes the
 # code (never tests/; it may only PROPOSE tests), the host runs the tests and pushes to the same branch.
 
 REVIEW_BOT = "github-actions"
+REVIEW_CHECKS = ("code_review", "claude_review")  # the second is its old name, still in the first test product
 TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
 
 
@@ -1335,7 +1336,7 @@ def gh_json(repo: Path, *args: str):
 
 
 def collect_findings(repo: Path, pr: dict) -> list[dict]:
-    """Open review threads from Claude review, failed CI checks, and trusted "/fix" notes since the last push."""
+    """Open review threads from the code review, failed CI checks, and trusted "/fix" notes since the last push."""
     owner, name = pr["nameWithOwner"].split("/")
     q = ("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){"
          "reviewThreads(first:100){nodes{id isResolved isOutdated path line "
@@ -1352,7 +1353,7 @@ def collect_findings(repo: Path, pr: dict) -> list[dict]:
     checks = subprocess.run(["gh", "pr", "checks", str(pr["number"]), "--json", "name,state,link"],
                             cwd=repo, env=gh_env(), capture_output=True, text=True)
     for ch in json.loads(checks.stdout or "[]"):
-        if ch["state"] != "FAILURE" or ch["name"] == "claude_review":
+        if ch["state"] != "FAILURE" or ch["name"] in REVIEW_CHECKS:
             continue
         m = re.search(r"/job/(\d+)", ch.get("link") or "")
         log = subprocess.run(["gh", "run", "view", "--job", m.group(1), "--log-failed"], cwd=repo,
@@ -1425,7 +1426,7 @@ def reported_fixed(reply: str, chosen: list[dict]) -> list[str]:
 
 def resolve_threads(repo: Path, record: dict) -> None:
     """Host-side, after the push: close the review threads this round fixed, so the next round does not
-    list them again. Claude review looks at the PR again and opens a new thread if a problem remains."""
+    list them again. The code review looks at the PR again and opens a new thread if a problem remains."""
     q = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
     record["threads_resolved"], record["threads_not_resolved"] = [], []
     for f in record["findings"]:
@@ -1459,7 +1460,7 @@ def cmd_fix(args: argparse.Namespace) -> None:
             sys.exit(f"This PR already had {rounds} fix rounds. The factory stops here: a human takes over.")
         findings = collect_findings(repo, pr)
         if not findings:
-            sys.exit("No open findings: no unresolved Claude review comments, failed checks or new /fix notes.")
+            sys.exit("No open findings: no unresolved code review comments, failed checks or new /fix notes.")
         print(f"PR #{pr['number']} {pr['title']} (branch {branch}, fix round {rounds + 1} of {MAX_FIX_ROUNDS})\n"
               f"Open findings:")
         chosen = pick_findings(findings)
@@ -1607,7 +1608,7 @@ def cmd_fix(args: argparse.Namespace) -> None:
 
 
 def post_fix_comment(repo: Path, record: dict, s: Settings) -> None:
-    """Host-side: say what this round did, then ask Claude review to look again."""
+    """Host-side: say what this round did, then ask the code review to look again."""
     t, f = record.get("test_stage", {}), record.get("fix_stage", {})
     body = (
         f"**Factory fix, round {record['round']} of {MAX_FIX_ROUNDS}** (run `{record['run_id']}`, "
@@ -1625,7 +1626,8 @@ def post_fix_comment(repo: Path, record: dict, s: Settings) -> None:
         + (f"\n**Tests the fixer proposes** (for the tester in the next round; add a `/fix` note to choose them):\n"
            f"{record['proposed_tests']}\n" if record.get("proposed_tests") else "")
     )
-    for text in (body, "/claude-review"):
+    old_name = (repo / ".github/workflows/claude_review.yml").is_file()
+    for text in (body, "/claude-review" if old_name else "/code-review"):
         subprocess.run(["gh", "pr", "comment", str(record["pr"]), "--body", text], cwd=repo, env=gh_env(),
                        capture_output=True, text=True)
 

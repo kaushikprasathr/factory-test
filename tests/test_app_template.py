@@ -31,6 +31,7 @@ def health() -> dict[str, str]:
 def status() -> dict[str, str]:
     return {"status": "ready"}
 ''',
+    "backend/public_endpoints.txt": "GET /api/status  # the brief says so\n",
     "backend/tests/test_main.py": '''import os
 
 from fastapi.testclient import TestClient

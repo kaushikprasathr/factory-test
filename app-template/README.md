@@ -18,6 +18,10 @@ To start an app, copy everything in this folder, hidden files included, into the
 | `.github/workflows/package_audit.yml` | Looks every day for packages with known security holes (OSV-Scanner) |
 | `.github/osv-scanner.toml` | Holes we accept until a date, because there is no fix yet |
 | `.github/secret-check-accepted` | Optional. Fingerprints of findings that a founder has accepted as not secret |
+| `.github/workflows/code_review.yml` | An AI reviewer that comments on each pull request. Write `/code-review` in a comment to run it again |
+| `security/` | Our own security rules, each with good and bad examples |
+| `scripts/security_check.py` | Runs our rules (Opengrep) and the public ones (Semgrep) |
+| `scripts/api_check.py` | Checks that endpoints need a sign-in, and that replies match the API's description (Schemathesis) |
 | `scripts/db_check.py` | Applies, undoes and applies again every database change on a real PostgreSQL |
 | `backend/` | Python packages, and the settings for Ruff and mypy |
 | `frontend/` | React packages, and the settings for TypeScript, ESLint, Vite, Vitest and Playwright |
@@ -32,5 +36,6 @@ Good to know:
 - **Types in test files aren't checked,** because tests are written before the code they use exists.
 - **Until there is app code,** `ci.yml` checks only the briefs and looks for leaked secrets.
 - **The settings of the checks are protected:** an agent can't change them. A founder changes them in a normal pull request.
+- **The AI review needs a token** in the repo's Actions secrets: `CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`. It is advice, so don't make it a required check.
+- **A table that all tenants share** needs a decision in `docs/decisions/`, and a founder adds its name to the rule `table-without-tenant`.
 
-Not here yet: security rules for the code, the generated API requests (Schemathesis), and the AI review.
