@@ -1,0 +1,55 @@
+# Runs the briefs' check, and every check and test in factory.toml, on each PR. The factory runs the same ones before it
+# opens a PR; this also covers what a person pushes. The versions are the same as in the factory's Docker image.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: factory_admin
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_INITDB_ARGS: --encoding=UTF8 --locale=C.UTF-8
+        ports: ["127.0.0.1:5432:5432"]
+        options: --health-cmd "pg_isready -U factory_admin" --health-interval 2s --health-retries 30
+    env:
+      DATABASE_URL: postgresql+psycopg://app@localhost:5432/app_test
+      RUFF_OUTPUT_FORMAT: github
+      UV_LOCKED: "1"
+      npm_config_ignore_scripts: "true"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 0  # the database check compares with main
+          persist-credentials: false
+      - run: python3 scripts/check_briefs.py
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: 22
+      # The app connects as "app", an ordinary user: an administrator would skip row-level security.
+      - name: Prepare the test database
+        run: |
+          psql -h localhost -U factory_admin -d postgres -qc "CREATE ROLE app LOGIN NOSUPERUSER NOBYPASSRLS"
+          printf '%s\n' '#!/bin/sh' 'set -e' \
+            'dropdb -h localhost -U factory_admin --if-exists --force app_test' \
+            'createdb -h localhost -U factory_admin -O app app_test' | sudo tee /usr/local/bin/reset-db >/dev/null
+          sudo chmod 755 /usr/local/bin/reset-db
+      - name: Install Betterleaks, which finds leaked secrets
+        run: |
+          curl -fsSL --retry 3 -o /tmp/b.tgz https://github.com/betterleaks/betterleaks/releases/download/v2.0.3/betterleaks_2.0.3_linux_x64.tar.gz
+          echo "08300905d9c526a19712779ba05084a734ed9fdcc633da72a8ec4a708a6ba2ac  /tmp/b.tgz" | sha256sum -c -
+          sudo tar xzf /tmp/b.tgz -C /usr/local/bin betterleaks
+          sudo install -m 644 .github/secret-check/betterleaks.toml /etc/betterleaks.toml
+          sudo install -m 755 .github/secret-check/secret-check /usr/local/bin/secret-check
+      - run: npm --prefix frontend ci
+      - run: node frontend/node_modules/@playwright/test/cli.js install --with-deps --only-shell chromium
+      - run: python3 scripts/run_checks.py

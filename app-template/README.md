@@ -7,6 +7,14 @@ To start an app, copy everything in this folder, hidden files included, into the
 | File | What it is |
 |---|---|
 | `factory.toml` | Tells the factory where the tests are and which checks to run |
+| `AGENTS.md` | The rules every agent reads first: scope, tenants, roles, secrets, database changes and tests |
+| `briefs/TEMPLATE.md` | The form for a brief |
+| `.claude/skills/new-brief/` | `/new-brief` in Claude Code: interviews you, writes the brief and opens its pull request |
+| `docs/` | How the app is put together, the founders' decisions, and one page per built feature |
+| `.github/workflows/ci.yml` | Runs every check and test on each pull request |
+| `.github/secret-check/` | The factory's secret check, for `ci.yml` |
+| `scripts/check_briefs.py` | Checks that a brief is complete |
+| `scripts/run_checks.py` | Runs everything in `factory.toml`, for `ci.yml` |
 | `.github/workflows/package_audit.yml` | Looks every day for packages with known security holes (OSV-Scanner) |
 | `.github/osv-scanner.toml` | Holes we accept until a date, because there is no fix yet |
 | `.github/secret-check-accepted` | Optional. Fingerprints of findings that a founder has accepted as not secret |
@@ -22,6 +30,7 @@ Good to know:
 - **`@playwright/test` has a fixed version** that matches the browser in the factory's Docker image. Change both together.
 - **The database check reads `backend/alembic.ini`.** In `alembic/env.py`, set `target_metadata` to the models and `compare_server_default=True`, and read the address from `DATABASE_URL`. A database rule written as a `CHECK` needs its own test, because Alembic doesn't compare those.
 - **Types in test files aren't checked,** because tests are written before the code they use exists.
+- **Until there is app code,** `ci.yml` checks only the briefs and looks for leaked secrets.
 - **The settings of the checks are protected:** an agent can't change them. A founder changes them in a normal pull request.
 
-Not here yet: security rules, the GitHub checks that run the tests, and the rules for agents (`AGENTS.md`).
+Not here yet: security rules for the code, the generated API requests (Schemathesis), and the AI review.
